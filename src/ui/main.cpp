@@ -13,6 +13,7 @@
 #include "settings/PathUtils.h"
 #include "settings/Settings.h"
 #include "storage/IndexStore.h"
+#include "ui/AppIdentity.h"
 #include "ui/FirstRunDialog.h"
 #include "ui/MainWindow.h"
 #include "ui/UiStallDetector.h"
@@ -51,6 +52,7 @@ int main(int argc, char* argv[]) {
                                     : existingLoggingRules + ";qt.qpa.theme.gnome.warning=false");
 
     QApplication app(argc, argv);
+    indexed::ApplyAppIdentity(app);
 
     const indexed::DataDirs dirs = indexed::ResolveDataDirs();
     indexed::EnsureDirectory(std::filesystem::path(dirs.configPath).parent_path().string());

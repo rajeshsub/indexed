@@ -49,6 +49,8 @@ add_library(indexed_ui_widgets STATIC
     IndexFileWatcher.cpp
     UiStallDetector.h
     UiStallDetector.cpp
+    AppIdentity.h
+    AppIdentity.cpp
     MainWindow.h
     MainWindow.cpp
 )
@@ -66,6 +68,21 @@ target_link_libraries(indexed_ui_widgets
 )
 
 indexed_enable_warnings(indexed_ui_widgets)
+
+# The app icon, built in so the window has it even where no .desktop file is
+# installed (src/ui/AppIdentity.h). The same PNGs packaging installs.
+qt_add_resources(indexed_ui_widgets "app_icons"
+    PREFIX "/icons"
+    BASE "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor"
+    FILES
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/16x16/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/32x32/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/48x48/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/64x64/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/128x128/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/256x256/apps/indexed.png"
+        "${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/512x512/apps/indexed.png"
+)
 
 add_executable(indexed
     main.cpp
