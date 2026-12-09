@@ -7,9 +7,12 @@ on:
   pull_request:
     branches: [ main ]
 
+# Every job runs on a pinned Ubuntu release, not ubuntu-latest: the pinned
+# apt versions below (cppcheck) exist only in that release, and ubuntu-latest
+# moving to 26.04 broke the lint job.
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -49,7 +52,7 @@ jobs:
 
   build-debug:
     needs: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -113,7 +116,7 @@ jobs:
 
   build-release:
     needs: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -157,7 +160,7 @@ jobs:
     # Trend-tracking only makes sense against main's history; PR branches
     # would pollute the cached series with throwaway data (docs/adr/0011).
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -331,7 +334,7 @@ jobs:
 
   build-asan:
     needs: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -364,7 +367,7 @@ jobs:
   release:
     needs: [ build-debug, build-release, build-asan ]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
