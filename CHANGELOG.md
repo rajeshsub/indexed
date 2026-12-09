@@ -50,8 +50,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   bar.
 - A folder moved into an indexed location no longer starts a thread per CPU
   to walk it.
+- The taskbar and window switcher show the `indexed` icon instead of a
+  generic one (on Plasma Wayland, a "W"), even when no `.desktop` file is
+  installed.
 
 ### Changed
+- New app icon: a file listing under a magnifier, redrawn to stay clear at
+  taskbar sizes.
 - Settings keeps the indexed folders as chosen: adding `/` no longer removes
   `/data` from the list. A folder the outer one already covers is still
   indexed once.
