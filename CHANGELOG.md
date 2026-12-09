@@ -5,6 +5,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `indexed` no longer uses up the system's inotify watch limit (KDE kept
+  asking to raise it). Unelevated, it watches only the folders it indexes,
+  skipping Excluded folders, other filesystems and symlinks, and never more
+  than half of `fs.inotify.max_user_watches`.
+- Sorting by Size (or any column) stays put while files change: a live
+  refresh with unchanged results does nothing, a changed one keeps the sort,
+  the selection and the scroll position, and rows of equal size no longer
+  reshuffle.
+- Double-clicking a result opens it, whatever the desktop's click setting.
+- Changes inside Excluded folders, and in elevated mode anywhere outside the
+  indexed paths, no longer get added to the index or refresh the results.
+- A folder created while `indexed` runs now shows up in search right away.
+- "Manual only" Automatic Reindex no longer rescans on every startup.
+- A renamed file keeps its size and date (an editor's save-by-rename used to
+  show the file as 0 B), and a file reported twice no longer appears twice.
+- Renaming or moving a folder no longer leaves its old contents behind in
+  search, and a folder moved into an indexed location gets its contents
+  indexed, elevated or not.
+- A folder deleted or moved away and recreated at once is watched again.
+- When another program has used up the system's inotify watches, `indexed`
+  gives some of its own back instead of holding on to all of them.
+- Changes made while the index is rebuilding are no longer lost.
+- Live refreshes with thousands of selected rows no longer freeze the
+  window; a list scrolled to the top shows new rows at the top; a new search
+  typed during a refresh starts at the top.
+- In elevated mode the status bar shows whether live updates are partial,
+  instead of "0 files".
+
+### Changed
+- Live updates report a file once its write completes, not once per write;
+  a file held open while it grows shows its new size when it is closed.
+- The Automatic Reindex interval also applies while `indexed` stays open;
+  the rebuild runs in the background with search still available.
+- When not every folder can be watched, or the system drops change
+  notifications, the status bar says "live updates partial" and its tooltip
+  explains what that means and how to catch up.
+
 ## [0.4.0] - 2026-09-25
 
 ### Fixed

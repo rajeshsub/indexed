@@ -182,6 +182,29 @@ TEST(FanotifyMonitor, ParsesLoneMovedToAsAdded) {
     EXPECT_EQ(event->path, "/mnt/data/sub/new.txt");
 }
 
+// F1t (gaps.md #15): elevated mode now asks for close-after-write, reported as
+// Modified, instead of one event per write.
+TEST(FanotifyMonitor, ParsesCloseWriteEventAsModified) {
+    auto stub = std::make_shared<StubFileHandleResolver>();
+    FanotifyMonitor monitor = MakeMonitorWithStub(stub);
+    std::vector<unsigned char> bytes = BuildFanotifyEventBytes(FAN_CLOSE_WRITE, "written.txt");
+
+    std::optional<FileChangeEvent> event = monitor.ParseFanotifyEvent(AsMetadata(bytes), 1);
+
+    ASSERT_TRUE(event.has_value());
+    EXPECT_EQ(event->type, FileChangeType::Modified);
+    EXPECT_EQ(event->path, "/mnt/data/sub/written.txt");
+}
+
+// F2t
+TEST(FanotifyMonitor, RequestsCloseWriteNotPerWriteModify) {
+    EXPECT_NE(FanotifyMonitor::kEventMask & FAN_CLOSE_WRITE, 0u);
+    EXPECT_EQ(FanotifyMonitor::kEventMask & FAN_MODIFY, 0u);
+    for (uint64_t bit : {FAN_CREATE, FAN_DELETE, FAN_MOVED_FROM, FAN_MOVED_TO, FAN_ONDIR}) {
+        EXPECT_NE(FanotifyMonitor::kEventMask & bit, 0u);
+    }
+}
+
 TEST(FanotifyMonitor, UnmappedMaskReturnsNullopt) {
     auto stub = std::make_shared<StubFileHandleResolver>();
     FanotifyMonitor monitor = MakeMonitorWithStub(stub);
@@ -237,10 +260,38 @@ TEST(FanotifyMonitor, StartMonitoringReturnsPromptlyWhenUnavailable) {
     bool callbackInvoked = false;
 
     auto start = std::chrono::steady_clock::now();
-    monitor.StartMonitoring(
-        "/", [&](const FileChangeEvent&) { callbackInvoked = true; }, stopToken);
+    indexed::MonitorRequest request;
+    request.root = "/";
+    request.onChange = [&](const FileChangeEvent&) { callbackInvoked = true; };
+    monitor.StartMonitoring(request, stopToken);
     auto elapsed = std::chrono::steady_clock::now() - start;
 
     EXPECT_LT(elapsed, std::chrono::seconds(2));
     EXPECT_FALSE(callbackInvoked);
+}
+
+// R8 (review D3): a folder moved out or in is reported as covering its
+// subtree, so Indexer drops or walks the contents; files and created
+// folders are not.
+TEST(FanotifyMonitor, FolderMovesCoverTheirSubtreeOtherEventsDoNot) {
+    auto stub = std::make_shared<StubFileHandleResolver>();
+    FanotifyMonitor monitor = MakeMonitorWithStub(stub);
+    const auto parse = [&](uint64_t mask) {
+        const std::vector<unsigned char> bytes = BuildFanotifyEventBytes(mask, "d");
+        return monitor.ParseFanotifyEvent(AsMetadata(bytes), 1);
+    };
+
+    const auto movedOut = parse(FAN_MOVED_FROM | FAN_ONDIR);
+    ASSERT_TRUE(movedOut.has_value());
+    EXPECT_EQ(movedOut->type, FileChangeType::Removed);
+    EXPECT_TRUE(movedOut->coversSubtree);
+
+    const auto movedIn = parse(FAN_MOVED_TO | FAN_ONDIR);
+    ASSERT_TRUE(movedIn.has_value());
+    EXPECT_EQ(movedIn->type, FileChangeType::Added);
+    EXPECT_TRUE(movedIn->coversSubtree);
+
+    EXPECT_FALSE(parse(FAN_MOVED_TO)->coversSubtree);
+    EXPECT_FALSE(parse(FAN_CREATE | FAN_ONDIR)->coversSubtree);
+    EXPECT_FALSE(parse(FAN_DELETE | FAN_ONDIR)->coversSubtree);
 }

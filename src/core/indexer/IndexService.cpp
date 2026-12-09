@@ -57,7 +57,8 @@ void IndexService::RequestIndexing(bool force, ScanOptions options, uint64_t sta
     }
     Enqueue(
         [this, force, options = std::move(options), staleThresholdSeconds, monitorAfter, cancel]() {
-            RunIndexing(force, options, staleThresholdSeconds, monitorAfter, cancel);
+            RunIndexing(force, options, staleThresholdSeconds, monitorAfter, cancel,
+                        /*reportBusy=*/true);
         });
 }
 
@@ -78,6 +79,23 @@ void IndexService::RequestSettingsChange(std::vector<std::string> oldRoots, Scan
     Enqueue([this, oldRoots = std::move(oldRoots), newOptions = std::move(newOptions),
              staleThresholdSeconds, monitorAfter, cancel]() {
         RunSettingsChange(oldRoots, newOptions, staleThresholdSeconds, monitorAfter, cancel);
+    });
+}
+
+void IndexService::RequestBackgroundRebuild(ScanOptions options, bool monitorAfter) {
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_) {
+            return;
+        }
+        // Registered so a later rebuild, Settings change or stop cancels it;
+        // it cancels nothing itself, and is not counted as busy.
+        scanCancels_.push_back(cancel);
+    }
+    Enqueue([this, options = std::move(options), monitorAfter, cancel]() {
+        RunIndexing(/*force=*/true, options, /*staleThresholdSeconds=*/0, monitorAfter, cancel,
+                    /*reportBusy=*/false);
     });
 }
 
@@ -237,25 +255,41 @@ void IndexService::CancelScans() {
 
 void IndexService::RunIndexing(bool force, const ScanOptions& options,
                                uint64_t staleThresholdSeconds, bool monitorAfter,
-                               const std::shared_ptr<std::atomic<bool>>& cancel) {
+                               const std::shared_ptr<std::atomic<bool>>& cancel, bool reportBusy) {
     if (!cancel->load()) {
-        BeginBusy();
-        StopMonitoring();
+        if (reportBusy) {
+            BeginBusy();
+        }
+        // Monitoring already fully covering exactly these roots keeps
+        // running through the rebuild, its changes held and replayed after
+        // the store swap (docs/adr/0015). Otherwise it restarts: on the new
+        // scope, or afresh where coverage was partial (unwatched folders,
+        // lost changes, a root that went away).
+        const bool keepMonitoring =
+            monitorAfter && IsMonitoring(options) && indexer_.LiveCoverageComplete();
+        if (keepMonitoring) {
+            indexer_.BeginBufferingLiveChanges();
+        } else {
+            StopMonitoring();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             scanRunning_ = true;
         }
         const bool completed = indexer_.StartIndexing(force, options, idxFilePath_, clockNs_(),
                                                       staleThresholdSeconds, cancel.get());
-        // Removals made during the scan were applied after it was saved.
-        if (FinishScan() && completed) {
+        const bool replayed = keepMonitoring && indexer_.ReplayBufferedLiveChanges(completed);
+        // Removals and live changes made during the scan were applied after
+        // it was saved.
+        const bool removedDuringScan = FinishScan();
+        if ((removedDuringScan || replayed) && completed) {
             indexer_.PersistLiveChanges(idxFilePath_);
         }
         if (completed) {
             needsFullRebuild_ = false;
             ReportIndexChanged(IndexChange::Kind::Built);
-            if (monitorAfter) {
-                StartMonitoring(options.rootPaths);
+            if (monitorAfter && !keepMonitoring) {
+                StartMonitoring(options);
             }
         } else {
             needsFullRebuild_ = true;
@@ -266,7 +300,16 @@ void IndexService::RunIndexing(bool force, const ScanOptions& options,
         // still empty).
         needsFullRebuild_ = true;
     }
-    EndBusy();
+    ForgetCancelToken(cancel);
+    if (reportBusy) {
+        EndBusy();
+    }
+}
+
+void IndexService::ForgetCancelToken(const std::shared_ptr<std::atomic<bool>>& cancel) {
+    // A finished scan's token has nothing left to cancel.
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::erase(scanCancels_, cancel);
 }
 
 void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
@@ -303,7 +346,7 @@ void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
         if (completed) {
             ReportIndexChanged(IndexChange::Kind::SettingsApplied);
             if (monitorAfter) {
-                StartMonitoring(newOptions.rootPaths);
+                StartMonitoring(newOptions);
             }
         }
     } else {
@@ -340,14 +383,18 @@ bool IndexService::FinishScan() {
     return !removed.empty();
 }
 
-void IndexService::StartMonitoring(const std::vector<std::string>& roots) {
+void IndexService::StartMonitoring(const ScanOptions& options) {
     if (!hasMonitorFactory_) {
         return;
     }
     StopMonitoring();
     monitorStop_.store(false);
-    monitorThread_ =
-        std::thread([this, roots]() { indexer_.StartLiveMonitoring(roots, monitorStop_); });
+    monitoredOptions_ = options;
+    monitorRunning_.store(true);
+    monitorThread_ = std::thread([this, options]() {
+        indexer_.StartLiveMonitoring(options, monitorStop_);
+        monitorRunning_.store(false);
+    });
 }
 
 void IndexService::StopMonitoring() {
@@ -355,6 +402,14 @@ void IndexService::StopMonitoring() {
     if (monitorThread_.joinable()) {
         monitorThread_.join();
     }
+    monitoredOptions_.reset();
+}
+
+bool IndexService::IsMonitoring(const ScanOptions& options) const {
+    // A monitor that gave up on its own has ended the thread: restart it.
+    return monitorRunning_.load() && monitoredOptions_.has_value() &&
+           monitoredOptions_->rootPaths == options.rootPaths &&
+           monitoredOptions_->excludedPaths == options.excludedPaths;
 }
 
 void IndexService::ReportStatus(const IndexerStatus& status) {

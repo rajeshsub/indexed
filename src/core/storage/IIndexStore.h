@@ -26,7 +26,7 @@ public:
 
     virtual void ApplyAdd(const FileEntry& entry) = 0;
     virtual void ApplyRemove(std::string_view path) = 0;
-    virtual void ApplyRename(std::string_view oldPath, std::string_view newPath) = 0;
+    virtual bool ApplyRename(std::string_view oldPath, std::string_view newPath) = 0;
     virtual void RemoveEntriesUnderPath(std::string_view pathPrefix) = 0;
 
     // Atomically replaces the live pool with an already-built pool (e.g. from

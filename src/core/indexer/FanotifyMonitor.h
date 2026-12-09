@@ -6,6 +6,7 @@
 #include "indexer/IChangeMonitor.h"
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,6 +60,12 @@ public:
 // InotifyWatcher's sibling implementation documents for its own case.
 class FanotifyMonitor : public IChangeMonitor {
 public:
+    // Events requested on the filesystem mark. FAN_CLOSE_WRITE, not
+    // FAN_MODIFY: one Modified per completed write rather than one per
+    // write() call anywhere on the filesystem (docs/adr/0015).
+    static constexpr uint64_t kEventMask =
+        FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_CLOSE_WRITE | FAN_ONDIR;
+
     // Uses a real ProcFdFileHandleResolver.
     FanotifyMonitor();
     // Test/DI seam: inject a stub resolver to avoid needing a real fanotify
@@ -83,13 +90,16 @@ public:
     // with EPERM.
     bool IsAvailable(const std::string& root) const override;
 
-    // Blocks until stopToken is set, invoking onChange on the calling thread
-    // for each live change under the filesystem containing `root`. Returns
-    // promptly without blocking if fanotify is unavailable (see class
-    // comment). Internally: fanotify_init, fanotify_mark(FAN_MARK_ADD |
-    // FAN_MARK_FILESYSTEM, ...) on `root`, then poll()s the fd with a short
-    // timeout so stopToken is checked regularly between reads.
-    void StartMonitoring(const std::string& root, ChangeCallback onChange,
+    // Blocks until stopToken is set, invoking request.onChange on the calling
+    // thread for each live change anywhere on the filesystem containing
+    // request.root (Indexer drops what lies outside the root or inside an
+    // excluded folder, docs/adr/0015). Coverage is always complete, reported
+    // once the mark is in place. Returns promptly without blocking if
+    // fanotify is unavailable (see class comment). Internally:
+    // fanotify_init, fanotify_mark(FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
+    // kEventMask) on the root, then poll()s the fd with a short timeout so
+    // stopToken is checked regularly between reads.
+    void StartMonitoring(const MonitorRequest& request,
                          const std::atomic<bool>& stopToken) override;
 
     // Core, testable parsing logic (mirrors MountEnumerator::ParseMountInfo):

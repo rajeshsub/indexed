@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,11 @@ public:
     virtual bool FastScanAvailable(const std::string& root) const = 0;
     virtual void Scan(const ScanOptions& options, ScanCallback onEntry, ProgressCallback onProgress,
                       const std::atomic<bool>& cancelToken) = 0;
+    // Stats exactly one path (a directory is not walked) and returns its
+    // entry, or nullopt if it is missing, inaccessible or a symlink (the
+    // no-follow-symlinks policy, docs/adr/0002). Live monitoring uses this to
+    // turn a bare changed path into an index entry.
+    virtual std::optional<FileEntry> StatPath(const std::string& path) const = 0;
 };
 
 }  // namespace indexed

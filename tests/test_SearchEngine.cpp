@@ -7,6 +7,7 @@
 #include "storage/IndexPool.h"
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <random>
 #include <set>
 #include <string>
@@ -85,9 +86,8 @@ std::set<size_t> ActualTokenMatches(SearchEngine& engine, const IndexPool& pool,
     options.caseSensitive = caseSensitive;
     auto results = engine.Search(pool, query, options, kNeverCancel);
     std::set<size_t> actual;
-    for (const auto& result : results) {
-        actual.insert(result.entryIndex);
-    }
+    std::transform(results.begin(), results.end(), std::inserter(actual, actual.end()),
+                   [](const auto& result) { return result.entryIndex; });
     return actual;
 }
 
@@ -351,7 +351,9 @@ TEST(SearchEngine, TokenModeMatchesRandomizedCorpusAgainstLiveTokenizeReference)
     std::mt19937 rng(12345);
     for (int i = 0; i < 300; ++i) {
         std::string name = RandomName(rng) + ".dat";
-        pool.AddEntry(MakeEntry(name, "/corpus/" + name));
+        // One folder per entry: two random names can collide, and a second
+        // entry at the same path replaces the first.
+        pool.AddEntry(MakeEntry(name, "/corpus/" + std::to_string(i) + "/" + name));
     }
 
     SearchEngine engine;

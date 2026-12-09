@@ -12,8 +12,10 @@ namespace indexed {
 // QAbstractTableModel over a DisplayEntry snapshot (indexed-plan.md §6.1,
 // §19). ResultView owns column widths/header behavior; this class only owns
 // the data + sorting/mapping logic. A fresh snapshot is loaded wholesale via
-// SetEntries every time a search completes -- there's no incremental
-// update path in v0.1.0.
+// SetEntries -- there's no incremental update path. ResultView::ApplyResults
+// decides when that happens: it pre-sorts new results with SortEntries so a
+// search costs one reset, and skips a live refresh whose rows are unchanged
+// (HasSameRows) so it costs none.
 class ResultModel : public QAbstractTableModel {
     Q_OBJECT
 
@@ -35,20 +37,38 @@ public:
                         int role = Qt::DisplayRole) const override;
     Qt::ItemFlags flags(const QModelIndex& index) const override;
 
-    // Sorts the internal snapshot in place. Size/Date sort numerically on
-    // DisplayEntry::sizeBytes/lastModifiedNs (not the formatted text, which
-    // would sort "10 B" before "9 B" lexically). Name/Path sort
-    // case-insensitively -- a reasonable default for a file-search tool
-    // where case-only differences are rare and users expect "a" and "A"
-    // to interleave, not cluster.
+    // Sorts the internal snapshot in place with SortEntries.
     //
-    // Implemented as a full beginResetModel()/endResetModel(), not the
-    // layoutAboutToBeChanged/changePersistentIndex/layoutChanged dance that
-    // would preserve selection: results re-populate on every search anyway
-    // (SetEntries fully replaces the snapshot), so there's little for a
-    // sort to preserve across, and the simpler reset is easier to reason
-    // about for v0.1.0.
+    // Implemented as one full beginResetModel()/endResetModel() per call,
+    // not the layoutAboutToBeChanged/changePersistentIndex/layoutChanged
+    // dance that would preserve selection: only QTreeView's own sorting calls
+    // it (a header click, or sortByColumn), where re-ordering the whole list
+    // is what was asked for. Search results never come through here --
+    // ResultView::ApplyResults sorts them with SortEntries before its single
+    // SetEntries reset and restores the user's place itself on a live
+    // refresh -- so the simpler reset stays easy to reason about.
     void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override;
+
+    // Sorts `entries` in place by `column`, in `order`. Size/Date sort
+    // numerically on DisplayEntry::sizeBytes/lastModifiedNs (not the
+    // formatted text, which would sort "10 B" before "9 B" lexically).
+    // Name/Path sort case-insensitively -- a reasonable default for a
+    // file-search tool where case-only differences are rare and users expect
+    // "a" and "A" to interleave, not cluster.
+    //
+    // A total order: rows equal on the column's key are ordered by full path
+    // (parentDir, then name, bytewise ascending) whatever `order` is, so
+    // sorting the same rows again -- e.g. a live refresh re-running the
+    // query -- gives the identical order instead of reshuffling equal sizes
+    // (std::sort alone is unstable). An unknown column leaves `entries` as is.
+    static void SortEntries(std::vector<DisplayEntry>& entries, int column, Qt::SortOrder order);
+
+    // True if `entries` has the same rows in the same order as the current
+    // snapshot, comparing name, parentDir, sizeBytes and lastModifiedNs. The
+    // display text is derived from those, and sourceIndex is ignored: it is
+    // a position in the SearchResult vector of whichever search built the
+    // row, not something the user sees.
+    bool HasSameRows(const std::vector<DisplayEntry>& entries) const;
 
     // Replaces the whole snapshot, e.g. when a new search completes.
     void SetEntries(std::vector<DisplayEntry> entries);

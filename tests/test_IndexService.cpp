@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -64,6 +65,18 @@ FileEntry MakeEntry(const std::string& path) {
 class HeldScanner : public indexed::IFileSystemScanner {
 public:
     bool FastScanAvailable(const std::string&) const override { return false; }
+    // Paths a test has declared to exist (for live changes); nothing else.
+    std::optional<FileEntry> StatPath(const std::string& path) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (std::find(existing_.begin(), existing_.end(), path) == existing_.end()) {
+            return std::nullopt;
+        }
+        return MakeEntry(path);
+    }
+    void AddExisting(const std::string& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        existing_.push_back(path);
+    }
 
     void Scan(const ScanOptions& options, indexed::ScanCallback onEntry,
               indexed::ProgressCallback onProgress, const std::atomic<bool>& cancelToken) override {
@@ -111,7 +124,8 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    std::vector<std::string> existing_;
     std::vector<std::vector<std::string>> scannedRoots_;
     int running_ = 0;
     int progressPerEntry_ = 0;
@@ -502,7 +516,7 @@ public:
                         std::atomic<int>& started)
         : active_(active), maxActive_(maxActive), started_(started) {}
     bool IsAvailable(const std::string&) const override { return true; }
-    void StartMonitoring(const std::string&, ChangeCallback,
+    void StartMonitoring(const indexed::MonitorRequest&,
                          const std::atomic<bool>& stopToken) override {
         const int now = ++active_;
         int seen = maxActive_.load();
@@ -540,8 +554,10 @@ TEST(IndexService, MonitoringIsStoppedBeforeARebuildAndRestartedAfter) {
     service.RequestIndexing(true, Roots({"/r"}), 3600, /*monitorAfter=*/true);
     ASSERT_TRUE(WaitUntil([&] { return started.load() == 1; }));
 
+    // Other roots: a rebuild of the same roots keeps monitoring running
+    // (see AChangeDuringARebuildOfTheSameRootsSurvivesTheSwap).
     const auto start = Clock::now();
-    service.RequestIndexing(true, Roots({"/r"}), 3600, true);
+    service.RequestIndexing(true, Roots({"/s"}), 3600, true);
     EXPECT_LT(Clock::now() - start, std::chrono::milliseconds(50));  // didn't wait for the stop
 
     ASSERT_TRUE(WaitUntil([&] { return started.load() == 2; }));
@@ -549,6 +565,118 @@ TEST(IndexService, MonitoringIsStoppedBeforeARebuildAndRestartedAfter) {
     service.Shutdown();
     EXPECT_EQ(active.load(), 0);
     std::remove(TempIndexPath("monitoring").c_str());
+}
+
+// Hands each monitor's request to the test, which delivers live changes
+// through it, until monitoring is stopped.
+class RelayMonitor : public IChangeMonitor {
+public:
+    RelayMonitor(std::mutex& mutex, std::optional<indexed::MonitorRequest>& slot,
+                 std::atomic<int>& started)
+        : mutex_(mutex), slot_(slot), started_(started) {}
+    bool IsAvailable(const std::string&) const override { return true; }
+    void StartMonitoring(const indexed::MonitorRequest& request,
+                         const std::atomic<bool>& stopToken) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            slot_ = request;
+        }
+        request.onCoverage(indexed::MonitorCoverage{true, 1});
+        ++started_;
+        while (!stopToken.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        slot_.reset();
+    }
+
+private:
+    std::mutex& mutex_;
+    std::optional<indexed::MonitorRequest>& slot_;
+    std::atomic<int>& started_;
+};
+
+// P7c (review P7): a rebuild of the roots already monitored keeps the
+// monitor running, and a change it reports mid-rebuild survives the store
+// swap and reaches the saved index.
+TEST(IndexService, AChangeDuringARebuildOfTheSameRootsSurvivesTheSwap) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    std::mutex slotMutex;
+    std::optional<indexed::MonitorRequest> slot;
+    std::atomic<int> started{0};
+    auto factory = [&](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+        return std::make_unique<RelayMonitor>(slotMutex, slot, started);
+    };
+    IndexService service(scanner, store, factory, TempIndexPath("buffered"), AlwaysSucceeds,
+                         recorder.Callbacks(), FakeClock);
+    service.RequestIndexing(true, Roots({"/r"}), 3600, /*monitorAfter=*/true);
+    ASSERT_TRUE(WaitUntil([&] { return started.load() == 1; }));
+
+    scanner.Hold();
+    service.RequestBackgroundRebuild(Roots({"/r"}), /*monitorAfter=*/true);
+    ASSERT_TRUE(WaitUntil([&] { return scanner.Running() == 1; }));
+    scanner.AddExisting("/r/new.txt");
+    {
+        std::lock_guard<std::mutex> lock(slotMutex);
+        ASSERT_TRUE(slot.has_value());
+        slot->onChange(indexed::FileChangeEvent{indexed::FileChangeType::Added, "/r/new.txt", ""});
+    }
+    scanner.Release();
+    service.Flush();
+
+    EXPECT_EQ(started.load(), 1);
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/r/a.txt", "/r/b.txt", "/r/new.txt"}));
+    IndexSerializer::LoadResult saved = IndexSerializer::Load(TempIndexPath("buffered"));
+    ASSERT_TRUE(saved.success);
+    size_t live = 0;
+    for (size_t i = 0; i < saved.pool.Count(); ++i) {
+        live += saved.pool.IsDeleted(i) ? 0 : 1;
+    }
+    EXPECT_EQ(live, 3u);
+    service.Shutdown();
+    std::remove(TempIndexPath("buffered").c_str());
+}
+
+// Reports partial coverage, then waits to be stopped.
+class PartialMonitor : public IChangeMonitor {
+public:
+    explicit PartialMonitor(std::atomic<int>& started) : started_(started) {}
+    bool IsAvailable(const std::string&) const override { return true; }
+    void StartMonitoring(const indexed::MonitorRequest& request,
+                         const std::atomic<bool>& stopToken) override {
+        request.onCoverage(indexed::MonitorCoverage{false, 1});
+        ++started_;
+        while (!stopToken.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    std::atomic<int>& started_;
+};
+
+// R17 (review): with coverage partial, a rebuild restarts monitoring, so
+// lost changes or unwatched folders get a fresh start instead of staying
+// partial for the session.
+TEST(IndexService, ARebuildRestartsMonitoringWhoseCoverageIsPartial) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    std::atomic<int> started{0};
+    auto factory = [&](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+        return std::make_unique<PartialMonitor>(started);
+    };
+    IndexService service(scanner, store, factory, TempIndexPath("partial_restart"), AlwaysSucceeds,
+                         recorder.Callbacks(), FakeClock);
+    service.RequestIndexing(true, Roots({"/r"}), 3600, /*monitorAfter=*/true);
+    ASSERT_TRUE(WaitUntil([&] { return started.load() == 1; }));
+
+    service.RequestBackgroundRebuild(Roots({"/r"}), /*monitorAfter=*/true);
+    EXPECT_TRUE(WaitUntil([&] { return started.load() == 2; }));
+    service.Shutdown();
+    std::remove(TempIndexPath("partial_restart").c_str());
 }
 
 // Extra: a file removed while a rebuild is running must not reappear once
@@ -622,9 +750,9 @@ class FiresOneRemovalMonitor : public IChangeMonitor {
 public:
     explicit FiresOneRemovalMonitor(std::string path) : path_(std::move(path)) {}
     bool IsAvailable(const std::string&) const override { return true; }
-    void StartMonitoring(const std::string&, ChangeCallback onChange,
+    void StartMonitoring(const indexed::MonitorRequest& request,
                          const std::atomic<bool>& stopToken) override {
-        onChange(FileChangeEvent{FileChangeType::Removed, path_, std::string()});
+        request.onChange(FileChangeEvent{FileChangeType::Removed, path_, std::string()});
         while (!stopToken.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -749,4 +877,25 @@ TEST(IndexService, ARebuildCancelledBeforeItRanForcesAFullRebuildNext) {
 
     EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/a", "/b"}));
     std::remove(TempIndexPath("skipped_rebuild").c_str());
+}
+
+// G4: the Automatic Reindex while the app runs (docs/adr/0015) rebuilds
+// without ever reporting busy, so the search box is never disabled for it.
+TEST(IndexService, BackgroundRebuildNeverReportsBusyAndSwapsInTheNewIndex) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    IndexService service(scanner, store, nullptr, TempIndexPath("background_rebuild"),
+                         AlwaysSucceeds, recorder.Callbacks(), FakeClock);
+
+    service.RequestBackgroundRebuild(Roots({"/bg"}), /*monitorAfter=*/false);
+    service.Flush();
+
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/bg/a.txt", "/bg/b.txt"}));
+    std::lock_guard<std::mutex> lock(recorder.mutex);
+    EXPECT_TRUE(recorder.busy.empty());
+    ASSERT_EQ(recorder.changes.size(), 1u);
+    EXPECT_EQ(recorder.changes[0].kind, IndexChange::Kind::Built);
+    service.Shutdown();
+    std::remove(TempIndexPath("background_rebuild").c_str());
 }

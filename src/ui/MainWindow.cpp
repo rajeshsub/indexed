@@ -10,7 +10,6 @@
 #include <QDesktopServices>
 #include <QFile>
 #include <QFileInfo>
-#include <QHeaderView>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QStatusBar>
@@ -18,6 +17,7 @@
 #include <QVBoxLayout>
 
 #include "Version.h"
+#include "indexer/ReindexSchedule.h"
 #include "indexer/StatusFile.h"
 #include "settings/PathUtils.h"
 #include "ui/DisplayEntry.h"
@@ -68,9 +68,18 @@ MainWindow::MainWindow(Settings& settings, IndexStore& store, ISearchEngine& eng
     // Coalesces bursts of live filesystem changes (e.g. a large copy from a
     // USB drive or a network share) into a single on-screen refresh.
     liveRefreshTimer_ = new QTimer(this);
+    liveRefreshTimer_->setObjectName("liveRefreshTimer");
     liveRefreshTimer_->setSingleShot(true);
     liveRefreshTimer_->setInterval(400);
     connect(liveRefreshTimer_, &QTimer::timeout, this, &MainWindow::RefreshVisibleResults);
+
+    // The Automatic Reindex interval also applies while the app stays open
+    // (docs/adr/0015). Ten minutes is far finer than the shortest interval
+    // (one hour) and the check itself is a clock read.
+    reindexTimer_ = new QTimer(this);
+    reindexTimer_->setInterval(std::chrono::minutes(10));
+    connect(reindexTimer_, &QTimer::timeout, this, [this]() { RunReindexCheck(NowNs()); });
+    reindexTimer_->start();
 
     // Every piece of index work runs on IndexService's threads; its
     // callbacks hop back here before touching any widget (docs/adr/0014).
@@ -246,29 +255,17 @@ void MainWindow::WireSearch() {
     });
     connect(coordinator_, &SearchCoordinator::ResultsReady, this,
             [this](std::vector<DisplayEntry> entries, bool capped) {
-                const bool preserve = preserveSelectionOnNextResults_;
-                preserveSelectionOnNextResults_ = false;
+                const bool preserve = !preserveViewStateForQuery_.isNull() &&
+                                      preserveViewStateForQuery_ == searchBox_->text();
+                preserveViewStateForQuery_ = QString();
                 if (searchBox_->text().size() < 2) {
                     return;  // box was cleared while this search was in flight
                 }
                 const size_t count = entries.size();
-                const ResultView::SelectionSnapshot selection =
-                    preserve ? resultView_->SnapshotSelection() : ResultView::SelectionSnapshot{};
-                resultModel_->SetEntries(std::move(entries));
-                // SetEntries's beginResetModel()/endResetModel() replaces the
-                // data in engine order; it doesn't re-run whatever sort the
-                // header is currently showing (that only happens on a header
-                // click), so a sort chosen before this search would silently
-                // stop applying -- while the header's arrow kept claiming it
-                // was still active -- without this.
-                const QHeaderView* header = resultView_->header();
-                if (header->sortIndicatorSection() >= 0) {
-                    resultView_->sortByColumn(header->sortIndicatorSection(),
-                                              header->sortIndicatorOrder());
-                }
-                if (preserve) {
-                    resultView_->RestoreSelection(selection);
-                }
+                // Sorted by the header's active sort before display (one
+                // model reset). On a live refresh, unchanged rows are left
+                // alone entirely and changed ones keep the user's place.
+                resultView_->ApplyResults(std::move(entries), preserve);
                 statusBar()->showMessage(QString::fromStdString(ResultCountText(count, capped)));
             });
 }
@@ -419,12 +416,12 @@ void MainWindow::RefreshVisibleResults() {
     // a delete, a trash) are reflected without the user retyping. A query
     // under 2 chars shows no results, so there is nothing to refresh.
     if (searchBox_->text().size() >= 2) {
-        // This re-query triggers a full ResultModel reset, which would drop
-        // the user's selection, current row, and keyboard focus while they
-        // may be mid-interaction with a result. Flag it so the ResultsReady
-        // handler restores those by path; a user-initiated search does not
-        // set this and resets normally.
-        preserveSelectionOnNextResults_ = true;
+        // A changed result set resets the model, which would drop the
+        // user's selection, current row, focus and scroll position while
+        // they may be mid-interaction with a result. Note the query so the
+        // ResultsReady handler restores those by path; a search the user
+        // starts meanwhile is for another query and resets normally.
+        preserveViewStateForQuery_ = searchBox_->text();
         coordinator_->SetQuery(searchBox_->text());
     }
 }
@@ -446,8 +443,28 @@ void MainWindow::SetSearchUiEnabled(bool enabled) {
 }
 
 void MainWindow::UpdateIdleStatus() {
-    indexStatusLabel_->setText(QString::fromStdString(
-        IndexSummaryText(lastEntryCount_, settings_.SelectedRoots(), lastBuildAgeSeconds_)));
+    std::string text =
+        IndexSummaryText(lastEntryCount_, settings_.SelectedRoots(), lastBuildAgeSeconds_);
+    const std::string coverage = LiveCoverageText(liveCoverageComplete_, watchedDirectories_);
+    if (!coverage.empty()) {
+        text += " | " + coverage;
+    }
+    indexStatusLabel_->setText(QString::fromStdString(text));
+    // Rule 33 disclosure (docs/adr/0015): say what partial coverage means
+    // and how to get full coverage.
+    QString tooltip;
+    if (!liveCoverageComplete_) {
+        tooltip =
+            tr("Some changes may not show until the next reindex: not every folder could "
+               "be watched for live changes, or the system dropped change notifications. "
+               "Watches come from fs.inotify.max_user_watches, which other applications "
+               "share; indexed takes at most half of it. Index > Rebuild Index Now "
+               "catches up at once.");
+        if (!elevated_) {
+            tooltip += tr(" Index > Elevate for Full-System Access watches every folder.");
+        }
+    }
+    indexStatusLabel_->setToolTip(tooltip);
 }
 
 void MainWindow::UpdateSearchOptionsLabel() {
@@ -461,9 +478,23 @@ void MainWindow::UpdateSearchOptionsLabel() {
 }
 
 void MainWindow::StartIndexing(bool force) {
-    const uint64_t staleSeconds = static_cast<uint64_t>(settings_.ReindexIntervalHours()) * 3600ULL;
-    service_->RequestIndexing(force, CurrentScanOptions(), staleSeconds,
+    service_->RequestIndexing(force, CurrentScanOptions(),
+                              StaleThresholdSeconds(settings_.ReindexIntervalHours()),
                               /*monitorAfter=*/!elevated_);
+}
+
+void MainWindow::RunReindexCheck(uint64_t nowNs) {
+    // Elevated: the helper owns the index and runs its own schedule.
+    if (elevated_ || !hasIndex_ || indexBusy_ || backgroundRebuildPending_) {
+        return;
+    }
+    const uint64_t ageSeconds =
+        nowNs > indexBuiltAtNs_ ? (nowNs - indexBuiltAtNs_) / 1'000'000'000ULL : 0;
+    if (!IsReindexDue(ageSeconds, settings_.ReindexIntervalHours())) {
+        return;
+    }
+    backgroundRebuildPending_ = true;
+    service_->RequestBackgroundRebuild(CurrentScanOptions(), /*monitorAfter=*/true);
 }
 
 void MainWindow::RebuildIndex() {
@@ -488,16 +519,34 @@ void MainWindow::SetIndexBusy(bool busy) {
 }
 
 void MainWindow::OnIndexStatus(const IndexerStatus& status) {
+    if (elevated_) {
+        // The helper indexes and monitors now; a late status from local
+        // indexing being stopped must not overwrite what it reports.
+        return;
+    }
     if (status.state == IndexerState::Scanning) {
+        if (backgroundRebuildPending_ && !indexBusy_) {
+            return;  // the background rebuild runs quietly (docs/adr/0015)
+        }
         statusBar()->showMessage(
             tr("Indexing… %1 files")
                 .arg(QString::fromStdString(FormatFileCount(status.filesIndexed))));
+    } else if (status.state == IndexerState::WatchingForChanges) {
+        liveCoverageComplete_ = status.liveCoverageComplete;
+        watchedDirectories_ = status.watchedDirectories;
+        if (hasIndex_) {
+            UpdateIdleStatus();
+        }
     }
 }
 
 void MainWindow::OnIndexChanged(const IndexChange& change) {
     lastEntryCount_ = change.entryCount;
     lastBuildAgeSeconds_ = change.indexAgeSeconds;
+    indexBuiltAtNs_ = NowNs() - change.indexAgeSeconds * 1'000'000'000ULL;
+    if (change.kind != IndexChange::Kind::PathsRemoved) {
+        backgroundRebuildPending_ = false;
+    }
     hasIndex_ = true;
     if (!indexBusy_) {
         SetSearchUiEnabled(true);  // e.g. the first index arrives from the elevated helper
@@ -541,8 +590,8 @@ void MainWindow::ApplySettings(const SettingsDialogResult& result) {
     // §19: old vs new roots -> incremental add/remove, or a full rebuild
     // when both changed; the index is saved and monitoring restarted on the
     // new roots, all on IndexService's worker (docs/adr/0014).
-    const uint64_t staleSeconds = static_cast<uint64_t>(settings_.ReindexIntervalHours()) * 3600ULL;
-    service_->RequestSettingsChange(oldRoots, CurrentScanOptions(), staleSeconds,
+    service_->RequestSettingsChange(oldRoots, CurrentScanOptions(),
+                                    StaleThresholdSeconds(settings_.ReindexIntervalHours()),
                                     /*monitorAfter=*/true);
 }
 
@@ -605,6 +654,12 @@ void MainWindow::OnHelperStarted() {
 
     // The helper indexes and monitors from here on.
     service_->RequestStopLocalIndexing();
+    backgroundRebuildPending_ = false;
+    liveCoverageComplete_ = true;  // until the helper's status file says otherwise
+    watchedDirectories_ = 0;
+    if (hasIndex_) {
+        UpdateIdleStatus();
+    }
 
     // The helper replaces idxFilePath_ by rename on every save, which a bare
     // QFileSystemWatcher stops tracking after the first time; IndexFileWatcher
@@ -656,9 +711,21 @@ void MainWindow::UpdateStatusFromHelperFile() {
     if (!status) {
         return;  // torn read mid-write; the next change retries
     }
-    if (status->state == IndexerState::WatchingForChanges || status->state == IndexerState::Idle) {
-        indexStatusLabel_->setText(QString::fromStdString(
-            IndexSummaryText(status->filesIndexed, status->locations, status->indexAgeSeconds)));
+    if (status->state == IndexerState::WatchingForChanges) {
+        // Carries the helper's live coverage, not a file count: the count
+        // comes from the index file it saves (OnIndexChanged).
+        liveCoverageComplete_ = status->liveCoverageComplete;
+        watchedDirectories_ = status->watchedDirectories;
+        if (hasIndex_) {
+            UpdateIdleStatus();
+        }
+    } else if (status->state == IndexerState::Idle) {
+        if (hasIndex_) {
+            UpdateIdleStatus();  // one place builds the summary and coverage notice
+        } else {
+            indexStatusLabel_->setText(QString::fromStdString(IndexSummaryText(
+                status->filesIndexed, status->locations, status->indexAgeSeconds)));
+        }
     } else {
         statusBar()->showMessage(QString::fromStdString(status->message));
     }

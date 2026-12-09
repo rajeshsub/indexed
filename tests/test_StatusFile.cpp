@@ -72,3 +72,31 @@ TEST(StatusFile, TruncatedMidWriteInputFailsToParse) {
 TEST(StatusFile, UnknownStateNameFailsToParse) {
     EXPECT_FALSE(ParseStatus("State=NotARealState\n").has_value());
 }
+
+// P1a (review P1): live coverage reaches the GUI through the status file.
+TEST(StatusFile, RoundTripsLiveCoverage) {
+    IndexerStatus status;
+    status.state = IndexerState::WatchingForChanges;
+    status.liveCoverageComplete = false;
+    status.watchedDirectories = 1234;
+
+    const std::optional<IndexerStatus> parsed = ParseStatus(SerializeStatus(status));
+
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed->liveCoverageComplete);
+    EXPECT_EQ(parsed->watchedDirectories, 1234u);
+}
+
+// P1a: a status file from a helper that predates the coverage keys still
+// parses, as complete coverage.
+TEST(StatusFile, StatusWithoutCoverageKeysParsesAsComplete) {
+    const std::string legacy =
+        "State=WatchingForChanges\nMessage=Watching\nFilesIndexed=0\nIndexAgeSeconds=0\n"
+        "LocationsCount=0\nSkippedCount=0\n";
+
+    const std::optional<IndexerStatus> parsed = ParseStatus(legacy);
+
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->liveCoverageComplete);
+    EXPECT_EQ(parsed->watchedDirectories, 0u);
+}

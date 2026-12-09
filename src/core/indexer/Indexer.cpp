@@ -1,7 +1,11 @@
 #include "indexer/Indexer.h"
 
+#include "indexer/MonitorScope.h"
 #include "storage/IndexSerializer.h"
+#include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -134,77 +138,237 @@ bool Indexer::SaveIndex(const std::string& idxFilePath, std::optional<uint64_t> 
     return IndexSerializer::WriteFileAtomically(idxFilePath, bytes);
 }
 
-void Indexer::StartLiveMonitoring(const std::vector<std::string>& roots,
-                                  const std::atomic<bool>& stopToken) {
-    ReportStatus(IndexerState::WatchingForChanges, "Watching for changes", 0, roots, 0);
+void Indexer::StartLiveMonitoring(const ScanOptions& options, const std::atomic<bool>& stopToken) {
+    const MonitorScope scope = MakeMonitorScope(options);
+    liveExcludedPaths_ = scope.excludedPaths;
+    liveStop_.store(&stopToken);
+    {
+        // Not complete until each monitor says how much it watches: an
+        // initial watch walk can take seconds.
+        std::lock_guard<std::mutex> lock(coverageMutex_);
+        liveRoots_ = scope.roots;
+        coverageByRoot_.assign(scope.roots.size(), MonitorCoverage{false, 0});
+        liveChangesLost_ = false;  // a fresh session after a stop: nothing lost yet
+        ReportMergedCoverageLocked();
+    }
+    const auto reportCoverage = [this](size_t rootIndex, const MonitorCoverage& coverage) {
+        std::lock_guard<std::mutex> lock(coverageMutex_);
+        coverageByRoot_[rootIndex] = coverage;
+        ReportMergedCoverageLocked();
+    };
 
     std::vector<std::unique_ptr<IChangeMonitor>> monitors;
     std::vector<std::thread> threads;
-    monitors.reserve(roots.size());
-    threads.reserve(roots.size());
+    monitors.reserve(scope.roots.size());
+    threads.reserve(scope.roots.size());
 
-    for (const std::string& root : roots) {
-        std::unique_ptr<IChangeMonitor> monitor = monitorFactory_(root);
+    for (size_t rootIndex = 0; rootIndex < scope.roots.size(); ++rootIndex) {
+        std::unique_ptr<IChangeMonitor> monitor = monitorFactory_(scope.roots[rootIndex]);
         if (!monitor) {
+            // No backend for this root: nothing in it is watched.
+            reportCoverage(rootIndex, MonitorCoverage{false, 0});
             continue;
         }
         IChangeMonitor* monitorPtr = monitor.get();
         monitors.push_back(std::move(monitor));
-        threads.emplace_back([this, monitorPtr, root, &stopToken]() {
-            monitorPtr->StartMonitoring(
-                root, [this](const FileChangeEvent& event) { ApplyChangeEvent(event); }, stopToken);
+        threads.emplace_back([this, monitorPtr, rootIndex, &scope, &reportCoverage, &stopToken]() {
+            MonitorRequest request;
+            request.root = scope.roots[rootIndex];
+            request.excludedPaths = scope.excludedPaths;
+            // Each monitor applies only changes under its own root: fanotify
+            // marks a whole filesystem, so with two roots on one filesystem
+            // both monitors report every change.
+            const MonitorScope rootScope{{scope.roots[rootIndex]}, scope.excludedPaths};
+            request.onChange = [this, rootScope](const FileChangeEvent& event) {
+                if (std::optional<FileChangeEvent> scoped = ScopeEvent(event, rootScope)) {
+                    HandleLiveChange(*scoped);
+                }
+            };
+            request.onCoverage = [rootIndex, &reportCoverage](const MonitorCoverage& coverage) {
+                reportCoverage(rootIndex, coverage);
+            };
+            monitorPtr->StartMonitoring(request, stopToken);
+            if (!stopToken.load()) {
+                // The monitor gave up on its own (e.g. the root vanished, or
+                // its backend failed to start): the root is unwatched now.
+                reportCoverage(rootIndex, MonitorCoverage{false, 0});
+            }
         });
     }
 
     for (std::thread& t : threads) {
         t.join();
     }
+    liveStop_.store(nullptr);
+}
+
+void Indexer::ReportMergedCoverageLocked() {
+    // One slot per root; each monitor overwrites its own and the merged view
+    // (every root complete, folder counts summed) is reported under the lock
+    // so the last status delivered is always the latest merge.
+    MonitorCoverage merged;
+    merged.complete = !liveChangesLost_;
+    for (const MonitorCoverage& each : coverageByRoot_) {
+        merged.complete = merged.complete && each.complete;
+        merged.watchedDirectories += each.watchedDirectories;
+    }
+    ReportWatchingStatus(liveRoots_, merged);
+}
+
+void Indexer::HandleLiveChange(const FileChangeEvent& event) {
+    std::lock_guard<std::mutex> lock(liveMutex_);
+    if (!bufferingLive_) {
+        ApplyChangeEvent(event);
+        return;
+    }
+    if (liveBuffer_.size() < liveBufferLimit_) {
+        liveBuffer_.push_back(event);
+        return;
+    }
+    if (!lostThisRound_) {
+        lostThisRound_ = true;
+        std::lock_guard<std::mutex> coverageLock(coverageMutex_);
+        liveChangesLost_ = true;
+        ReportMergedCoverageLocked();
+    }
+}
+
+void Indexer::BeginBufferingLiveChanges() {
+    std::lock_guard<std::mutex> lock(liveMutex_);
+    bufferingLive_ = true;
+    lostThisRound_ = false;
+}
+
+bool Indexer::ReplayBufferedLiveChanges(bool rebuildCompleted) {
+    // Drained in batches outside liveMutex_, so monitors reporting meanwhile
+    // only append (and never wait on a long replay, which would let the
+    // kernel's queue overflow). Buffering ends once the buffer is empty, so
+    // every change lands after the older buffered ones.
+    bool replayedAny = false;
+    bool lostThisRound = false;
+    for (;;) {
+        std::vector<FileChangeEvent> batch;
+        {
+            std::lock_guard<std::mutex> lock(liveMutex_);
+            if (liveBuffer_.empty()) {
+                bufferingLive_ = false;
+                lostThisRound = lostThisRound_;
+                break;
+            }
+            batch.swap(liveBuffer_);
+        }
+        replayedAny = true;
+        for (const FileChangeEvent& event : batch) {
+            ApplyChangeEvent(event);
+        }
+    }
+    std::lock_guard<std::mutex> coverageLock(coverageMutex_);
+    // Only a completed rebuild catches up on changes lost earlier.
+    const bool lost = rebuildCompleted ? lostThisRound : (liveChangesLost_ || lostThisRound);
+    if (liveChangesLost_ != lost) {
+        liveChangesLost_ = lost;
+        ReportMergedCoverageLocked();
+    }
+    return replayedAny;
+}
+
+bool Indexer::LiveCoverageComplete() {
+    std::lock_guard<std::mutex> lock(coverageMutex_);
+    return !liveChangesLost_ &&
+           std::all_of(coverageByRoot_.begin(), coverageByRoot_.end(),
+                       [](const MonitorCoverage& coverage) { return coverage.complete; });
+}
+
+void Indexer::SetLiveChangeBufferLimit(size_t limit) {
+    std::lock_guard<std::mutex> lock(liveMutex_);
+    liveBufferLimit_ = limit;
+}
+
+void Indexer::ReportWatchingStatus(const std::vector<std::string>& roots,
+                                   const MonitorCoverage& coverage) {
+    if (!statusCallback_) {
+        return;
+    }
+    IndexerStatus status;
+    status.state = IndexerState::WatchingForChanges;
+    status.message = "Watching for changes";
+    status.locations = roots;
+    status.liveCoverageComplete = coverage.complete;
+    status.watchedDirectories = coverage.watchedDirectories;
+    statusCallback_(status);
 }
 
 void Indexer::ApplyChangeEvent(const FileChangeEvent& event) {
     switch (event.type) {
         case FileChangeType::Removed:
-            store_.ApplyRemove(event.path);
+            if (event.coversSubtree) {
+                store_.RemoveEntriesUnderPath(event.path);
+            } else {
+                store_.ApplyRemove(event.path);
+            }
             NotifyMutation();
             return;
         case FileChangeType::Renamed:
-            store_.ApplyRename(event.oldPath, event.path);
+            if (event.coversSubtree) {
+                // A folder's entries can't be carried over one by one without
+                // a scan of the whole index per entry; drop the old subtree
+                // and walk the new one, which also applies the exclusions to
+                // where the folder landed.
+                store_.RemoveEntriesUnderPath(event.oldPath);
+                AddPathAndSubtree(event.path);
+            } else if (!store_.ApplyRename(event.oldPath, event.path)) {
+                // The old path was never indexed: index the new one as found.
+                AddStatted(event.path);
+            }
             NotifyMutation();
             return;
         case FileChangeType::Modified:
             // Pool entries are append-only (docs/adr/0006) -- there is no
             // "modify in place". Drop the stale record, then fall through to
-            // the Added path to re-scan and add the fresh one.
+            // the Added path to stat and add the fresh one.
             store_.ApplyRemove(event.path);
             [[fallthrough]];
         case FileChangeType::Added: {
             // fanotify/inotify report a bare path with no metadata attached
-            // (indexed-plan.md §7.2); re-scan just this path via the
-            // injected scanner to obtain a full FileEntry, mirroring what a
-            // real backend would do with `stat`.
-            ScanOptions options;
-            options.rootPaths = {event.path};
-            std::atomic<bool> cancelToken{false};
-            bool found = false;
-            FileEntry entry;
-            scanner_.Scan(
-                options,
-                [&entry, &found](const FileEntry& scanned) {
-                    entry = scanned;
-                    found = true;
-                },
-                [](uint64_t, const std::string&) {}, cancelToken);
-            if (found) {
-                store_.ApplyAdd(entry);
-            }
+            // (indexed-plan.md §7.2); stat exactly that path. A new folder is
+            // added as itself unless the event covers its subtree (a folder
+            // moved in): a created folder's contents arrive as their own
+            // events, so walking it here would add them twice.
+            const bool added =
+                event.coversSubtree ? AddPathAndSubtree(event.path) : AddStatted(event.path);
             // A Modified event always mutated (the ApplyRemove above); an
-            // Added event only mutated if the re-scan found the file.
-            if (found || event.type == FileChangeType::Modified) {
+            // Added event only mutated if the path still exists.
+            if (added || event.type == FileChangeType::Modified) {
                 NotifyMutation();
             }
             return;
         }
     }
+}
+
+bool Indexer::AddStatted(const std::string& path) {
+    const std::optional<FileEntry> entry = scanner_.StatPath(path);
+    if (entry.has_value()) {
+        store_.ApplyAdd(*entry);
+    }
+    return entry.has_value();
+}
+
+bool Indexer::AddPathAndSubtree(const std::string& path) {
+    if (!AddStatted(path)) {
+        return false;
+    }
+    ScanOptions options;
+    options.rootPaths = {path};
+    options.excludedPaths = liveExcludedPaths_;
+    // Stops with monitoring, so a large folder moved in never holds up a
+    // stop (or the app's exit) until it has been walked.
+    const std::atomic<bool> neverCancelled{false};
+    const std::atomic<bool>* liveStop = liveStop_.load();
+    scanner_.Scan(
+        options, [this](const FileEntry& entry) { store_.ApplyAdd(entry); },
+        [](uint64_t, const std::string&) {}, liveStop != nullptr ? *liveStop : neverCancelled);
+    return true;
 }
 
 void Indexer::NotifyMutation() {

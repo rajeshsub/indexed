@@ -13,6 +13,7 @@ public:
                 (const ScanOptions& options, ScanCallback onEntry, ProgressCallback onProgress,
                  const std::atomic<bool>& cancelToken),
                 (override));
+    MOCK_METHOD(std::optional<FileEntry>, StatPath, (const std::string& path), (const, override));
 };
 
 }  // namespace indexed

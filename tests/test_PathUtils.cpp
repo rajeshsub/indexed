@@ -15,6 +15,8 @@ using indexed::ExecutableDir;
 using indexed::FormatAge;
 using indexed::FormatFileCount;
 using indexed::FormatLocationList;
+using indexed::IsPathExcluded;
+using indexed::IsPathUnderOrEqual;
 using indexed::IsPortableMode;
 using indexed::Logger;
 using indexed::LogLevel;
@@ -242,6 +244,31 @@ TEST(PathUtils, CollapseRedundantRootsKeepsNonExistentPathsViaTextualFallback) {
 TEST(PathUtils, CanonicalizeBestEffortStripsTrailingSlashOnMissingPath) {
     EXPECT_EQ(CanonicalizeBestEffort("/no/such/path/"), "/no/such/path");
     EXPECT_EQ(CanonicalizeBestEffort("/"), "/");
+}
+
+// A1
+TEST(PathUtils, PathEqualToOrInsideBaseCountsAsUnderIt) {
+    EXPECT_TRUE(IsPathUnderOrEqual("/home/user", "/home/user"));
+    EXPECT_TRUE(IsPathUnderOrEqual("/home/user/a", "/home/user"));
+    EXPECT_TRUE(IsPathUnderOrEqual("/home/user/a/b/c.txt", "/home/user"));
+    EXPECT_FALSE(IsPathUnderOrEqual("/home", "/home/user"));
+    EXPECT_TRUE(IsPathExcluded("/home/user/.cache/x", {"/tmp", "/home/user/.cache"}));
+    EXPECT_FALSE(IsPathExcluded("/home/user/docs/x", {"/tmp", "/home/user/.cache"}));
+}
+
+// A2
+TEST(PathUtils, SiblingSharingAPrefixIsNotUnderBase) {
+    EXPECT_FALSE(IsPathUnderOrEqual("/home/userfoo", "/home/user"));
+    EXPECT_FALSE(IsPathUnderOrEqual("/home/userfoo/a", "/home/user"));
+    EXPECT_FALSE(IsPathExcluded("/home/user/.cachefoo/x", {"/home/user/.cache"}));
+}
+
+// A3
+TEST(PathUtils, RootBaseContainsEveryAbsolutePath) {
+    EXPECT_TRUE(IsPathUnderOrEqual("/", "/"));
+    EXPECT_TRUE(IsPathUnderOrEqual("/a", "/"));
+    EXPECT_TRUE(IsPathUnderOrEqual("/home/user/x", "/"));
+    EXPECT_TRUE(IsPathExcluded("/var/x", {"/"}));
 }
 
 TEST(Logger, LogAppendsTimestampedLineAndCreatesParentDirectory) {

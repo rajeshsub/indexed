@@ -12,7 +12,9 @@
 #include "indexer/FanotifyMonitor.h"
 #include "indexer/IChangeMonitor.h"
 #include "indexer/Indexer.h"
+#include "indexer/InotifyWatchBudget.h"
 #include "indexer/InotifyWatcher.h"
+#include "indexer/ReindexSchedule.h"
 #include "indexer/SaveThrottle.h"
 #include "indexer/StatusFile.h"
 #include "indexer/WalkScanner.h"
@@ -136,16 +138,18 @@ const char* ElevationErrorName(ElevationError error) {
 
 // Prefers fanotify (whole-mount, this process's privilege level permitting)
 // and falls back to inotify per root, matching the selection policy in
-// docs/adr/0007-fanotify-vs-inotify-monitoring.md. A null return means
-// neither backend is usable for that root; Indexer::StartLiveMonitoring
+// docs/adr/0007-fanotify-vs-inotify-monitoring.md. Every inotify fallback
+// draws from `budget`, shared across roots (docs/adr/0015). A null return
+// means neither backend is usable for that root; Indexer::StartLiveMonitoring
 // already treats a null monitor as "skip this root" (rescan-only degraded
 // mode), so no special handling is needed here.
-std::unique_ptr<IChangeMonitor> ChooseMonitor(const std::string& root) {
+std::unique_ptr<IChangeMonitor> ChooseMonitor(const std::string& root,
+                                              const std::shared_ptr<InotifyWatchBudget>& budget) {
     auto fanotify = std::make_unique<FanotifyMonitor>();
     if (fanotify->IsAvailable(root)) {
         return fanotify;
     }
-    auto inotify = std::make_unique<InotifyWatcher>();
+    auto inotify = std::make_unique<InotifyWatcher>(budget);
     if (inotify->IsAvailable(root)) {
         return inotify;
     }
@@ -227,7 +231,13 @@ int main() {
     constexpr auto kScanStatusInterval = std::chrono::milliseconds(100);
     std::mutex statusMutex;
     std::chrono::steady_clock::time_point lastScanStatus{};
+    // Set from monitor threads; logged from the main loop (Logger is
+    // single-threaded by design).
+    std::atomic<bool> liveCoveragePartial{false};
     auto writeStatus = [&](const IndexerStatus& status) {
+        if (status.state == IndexerState::WatchingForChanges) {
+            liveCoveragePartial.store(!status.liveCoverageComplete);
+        }
         const std::string text = SerializeStatus(status);
         std::lock_guard<std::mutex> lock(statusMutex);
         if (status.state == IndexerState::Scanning) {
@@ -279,9 +289,11 @@ int main() {
     // and at least 5x that save's duration (docs/adr/0014).
     constexpr uint64_t kLiveSaveIntervalNs = 2'000'000'000ULL;
     SaveThrottle liveSaves(kLiveSaveIntervalNs, NowNs());
+    auto watchBudget = std::make_shared<InotifyWatchBudget>(InotifyWatchBudget::FromSystemLimit());
     Indexer indexer(
-        scanner, store, ChooseMonitor, writeStatus, [&liveSaves]() { liveSaves.MarkDirty(); },
-        indexFileIo);
+        scanner, store,
+        [watchBudget](const std::string& root) { return ChooseMonitor(root, watchBudget); },
+        writeStatus, [&liveSaves]() { liveSaves.MarkDirty(); }, indexFileIo);
     InstallSignalHandlers();
 
     auto currentOptions = [&]() {
@@ -291,7 +303,7 @@ int main() {
         return options;
     };
     auto staleThresholdSeconds = [&]() {
-        return static_cast<uint64_t>(settings.ReindexIntervalHours()) * 3600ULL;
+        return StaleThresholdSeconds(settings.ReindexIntervalHours());
     };
 
     indexer.StartIndexing(/*force=*/false, currentOptions(), dirs.indexPath, NowNs(),
@@ -301,8 +313,9 @@ int main() {
 
     std::atomic<bool> monitorStop{false};
     std::thread monitorThread(
-        [&]() { indexer.StartLiveMonitoring(currentOptions().rootPaths, monitorStop); });
+        [&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
 
+    bool loggedPartialCoverage = false;
     while (!g_stop.load()) {
         if (g_reloadSettings.exchange(false)) {
             const ElevationError reloadError =
@@ -320,19 +333,50 @@ int main() {
                                   staleThresholdSeconds());
             liveSaves.MarkSaved(NowNs());
             monitorStop.store(false);
-            monitorThread = std::thread(
-                [&]() { indexer.StartLiveMonitoring(currentOptions().rootPaths, monitorStop); });
+            monitorThread =
+                std::thread([&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
         }
+        // The Automatic Reindex interval also applies while the helper keeps
+        // running (docs/adr/0015). The build timestamp only changes on this
+        // thread (StartIndexing), so reading it here needs no lock.
+        const uint64_t nowNs = NowNs();
+        const uint64_t builtNs = store.GetBuildTimestamp();
+        const uint64_t indexAgeSeconds = nowNs > builtNs ? (nowNs - builtNs) / 1'000'000'000ULL : 0;
+        if (IsReindexDue(indexAgeSeconds, settings.ReindexIntervalHours())) {
+            logger.Log("automatic reindex due");
+            g_reindexNow.store(true);
+        }
+        const bool partial = liveCoveragePartial.load();
+        if (partial && !loggedPartialCoverage) {
+            logger.Log(
+                "live monitoring is partial: some folders are not watched or change notifications "
+                "were lost; the next reindex catches up",
+                LogLevel::Warning);
+        }
+        loggedPartialCoverage = partial;
         if (g_reindexNow.exchange(false)) {
             logger.Log("reindex requested");
-            monitorStop.store(true);
-            monitorThread.join();
-            indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
-                                  staleThresholdSeconds());
-            liveSaves.MarkSaved(NowNs());
-            monitorStop.store(false);
-            monitorThread = std::thread(
-                [&]() { indexer.StartLiveMonitoring(currentOptions().rootPaths, monitorStop); });
+            if (indexer.LiveCoverageComplete()) {
+                // Same scope, fully covered: monitoring keeps running, its
+                // changes held and replayed after the swap, so none made
+                // during the scan are lost (docs/adr/0015).
+                indexer.BeginBufferingLiveChanges();
+                indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
+                                      staleThresholdSeconds());
+                liveSaves.MarkSaved(NowNs());
+                indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true);
+            } else {
+                // Partial coverage: restart monitoring with the rebuild, so
+                // unwatched folders and lost changes get a fresh start.
+                monitorStop.store(true);
+                monitorThread.join();
+                indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
+                                      staleThresholdSeconds());
+                liveSaves.MarkSaved(NowNs());
+                monitorStop.store(false);
+                monitorThread = std::thread(
+                    [&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
+            }
         }
         if (liveSaves.ShouldSave(NowNs())) {
             const uint64_t saveStartNs = NowNs();

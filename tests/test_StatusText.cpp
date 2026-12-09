@@ -74,3 +74,10 @@ TEST(StatusText, SearchOptionsTextAllOnTogether) {
     EXPECT_EQ(SearchOptionsText(options),
               "Regex: ON | Case: ON | Whole Word: ON | Match Path: ON | Diacritics: ON");
 }
+
+// G1
+TEST(StatusText, LiveCoverageTextOnlyWhenPartial) {
+    EXPECT_EQ(indexed::LiveCoverageText(true, 151000), "");
+    EXPECT_EQ(indexed::LiveCoverageText(false, 262144),
+              "live updates partial (262,144 folders watched)");
+}

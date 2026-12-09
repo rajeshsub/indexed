@@ -28,6 +28,11 @@ public:
 
     void Scan(const ScanOptions& options, ScanCallback onEntry, ProgressCallback onProgress,
               const std::atomic<bool>& cancelToken) override;
+
+    // One statx(AT_SYMLINK_NOFOLLOW) of `path`; builds the entry exactly as
+    // Scan would emit it (same size/mtime units, same hidden/directory
+    // attribute rules).
+    std::optional<FileEntry> StatPath(const std::string& path) const override;
 };
 
 }  // namespace indexed

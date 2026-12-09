@@ -1,5 +1,7 @@
 #include "storage/IndexPool.h"
 
+#include <absl/hash/hash.h>
+
 #include <algorithm>
 #include <cstring>
 #include <iterator>
@@ -85,6 +87,14 @@ void IndexPool::AddEntry(const FileEntry& entry) {
     nameTokenSpans_.insert(nameTokenSpans_.end(), spans.begin(), spans.end());
 
     meta_.push_back(meta);
+    IndexLivePath(meta_.size() - 1);
+}
+
+void IndexPool::Reserve(size_t entries) {
+    meta_.reserve(entries);
+    nameTokenStart_.reserve(entries);
+    nameTokenCount_.reserve(entries);
+    liveIndexByPathHash_.reserve(entries);
 }
 
 size_t IndexPool::Count() const {
@@ -107,21 +117,70 @@ IndexPool::EntryView IndexPool::GetEntry(size_t index) const {
 }
 
 void IndexPool::MarkDeleted(size_t index) {
-    meta_.at(index).deleted = 1;
+    EntryMeta& meta = meta_.at(index);
+    if (meta.deleted != 0) {
+        return;
+    }
+    UnindexLivePath(index);
+    meta.deleted = 1;
 }
 
 bool IndexPool::IsDeleted(size_t index) const {
     return meta_.at(index).deleted != 0;
 }
 
+uint64_t IndexPool::DefaultPathHash(std::string_view path) {
+    return absl::HashOf(path);
+}
+
+std::string_view IndexPool::PathAt(size_t index) const {
+    const EntryMeta& meta = meta_[index];
+    return {pathPool_.data() + meta.pathOffset, meta.pathLen};
+}
+
+void IndexPool::IndexLivePath(size_t index) {
+    const std::string_view path = PathAt(index);
+    if (const auto existing = FindByPath(path)) {
+        // The same path is live already: the newer entry replaces it, so a
+        // path never has two live rows. This also cleans duplicates out of
+        // an index written before this rule existed, as it loads.
+        UnindexLivePath(*existing);
+        meta_[*existing].deleted = 1;
+    }
+    const auto [slot, inserted] =
+        liveIndexByPathHash_.try_emplace(pathHash_(path), static_cast<uint32_t>(index));
+    if (!inserted) {
+        collidedEntries_.push_back(static_cast<uint32_t>(index));
+    }
+}
+
+void IndexPool::UnindexLivePath(size_t index) {
+    const auto slot = liveIndexByPathHash_.find(pathHash_(PathAt(index)));
+    if (slot != liveIndexByPathHash_.end() && slot->second == index) {
+        const uint64_t hash = slot->first;
+        liveIndexByPathHash_.erase(slot);
+        // A collided entry with the same hash can now take the freed slot.
+        const auto heir =
+            std::find_if(collidedEntries_.begin(), collidedEntries_.end(),
+                         [&](uint32_t other) { return pathHash_(PathAt(other)) == hash; });
+        if (heir != collidedEntries_.end()) {
+            liveIndexByPathHash_.emplace(pathHash_(PathAt(*heir)), *heir);
+            collidedEntries_.erase(heir);
+        }
+        return;
+    }
+    std::erase(collidedEntries_, static_cast<uint32_t>(index));
+}
+
 std::optional<size_t> IndexPool::FindByPath(std::string_view path) const {
-    for (size_t i = 0; i < meta_.size(); ++i) {
-        if (IsDeleted(i)) {
-            continue;
-        }
-        if (GetEntry(i).path == path) {
-            return i;
-        }
+    const auto slot = liveIndexByPathHash_.find(pathHash_(path));
+    if (slot != liveIndexByPathHash_.end() && PathAt(slot->second) == path) {
+        return slot->second;
+    }
+    const auto collided = std::find_if(collidedEntries_.begin(), collidedEntries_.end(),
+                                       [&](uint32_t index) { return PathAt(index) == path; });
+    if (collided != collidedEntries_.end()) {
+        return *collided;
     }
     return std::nullopt;
 }
@@ -160,6 +219,12 @@ IndexPool IndexPool::LoadFromPathPool(std::vector<EntryMeta> meta, std::vector<c
         pool.nameTokenStart_.push_back(static_cast<uint32_t>(pool.nameTokenSpans_.size()));
         pool.nameTokenCount_.push_back(static_cast<uint16_t>(spans.size()));
         pool.nameTokenSpans_.insert(pool.nameTokenSpans_.end(), spans.begin(), spans.end());
+    }
+    pool.liveIndexByPathHash_.reserve(pool.meta_.size());
+    for (size_t i = 0; i < pool.meta_.size(); ++i) {
+        if (pool.meta_[i].deleted == 0) {
+            pool.IndexLivePath(i);
+        }
     }
     return pool;
 }
