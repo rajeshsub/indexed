@@ -267,17 +267,22 @@ public:
 **Implementation:**
 - Iterative walk using the raw `getdents64` syscall (via `syscall(SYS_getdents64, ...)`) over
   `open(dir, O_RDONLY|O_DIRECTORY)`. Faster than `readdir()` (fewer allocations, batched).
-- **Do not cross mount boundaries** unless the mount is itself a selected root. Detect via
-  `statx` `stx_mnt_id` (kernel ≥5.8) or by comparing `st_dev`. This prevents descending into
-  pseudo/network mounts and avoids double-indexing.
+- **Do not cross mount boundaries**; a mount that is itself a selected root is walked as a
+  root of its own. Detected with `statx`'s `STATX_ATTR_MOUNT_ROOT` (kernel ≥5.8), falling back
+  to comparing `st_dev`. Nested btrfs subvolumes (their own `st_dev`, same mount) are entered;
+  read-only ones (snapshots) are not. This prevents descending into pseudo/network mounts and
+  bind mounts and avoids double-indexing (`docs/adr/0017`).
 - **Skip symlinks** (don't follow) to avoid loops -- mirrors winindex skipping reparse points.
 - **Exclusions:** prune any directory whose path matches an excluded prefix (normalize
   trailing `/`). Compare on canonical absolute paths.
 - **Redundant roots:** before the walk, collapse `rootPaths` to the minimal set of
   ancestors (`PathUtils::CollapseRedundantRoots`) -- canonicalize each entry, then drop any
-  that is equal to or nested under another. `Settings` already enforces this invariant on
-  `SelectedRoots`, but `WalkScanner` re-applies it defensively so a caller passing both `/`
-  and `/home` can never emit the `/home` subtree twice (§18).
+  that is equal to or nested under another and that the other's walk reaches (a nested root
+  on another mount, like a separate `/home` under `/`, is kept: ADR-0017). This happens
+  where the roots are used (`WalkScanner`, the monitors' `MonitorScope`), by what is
+  mounted then; `Settings` stores the selection as chosen, only normalized, so a caller
+  passing both `/` and a `/home` on the same mount never emits the `/home` subtree twice
+  (§18).
 - **Metadata:** use `statx` with a mask requesting only `size|mtime|type|mode`. Consider
   `AT_STATX_DONT_SYNC` for speed. `d_type` from `getdents64` often gives file type without a
   stat -- use it to skip `statx` on entries where only name is needed (but we need size+mtime
@@ -592,7 +597,7 @@ Payload:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `SelectedRoots` | chosen on first run | newline-separated absolute paths to index (mounts or folders). Always stored as the minimal ancestor set: redundant nested entries (e.g. `/home` when `/` is also present) are collapsed away on both load and save, so a superset and its subset can never both be indexed (§18). `Load()` collapses in memory only; the file catches up on the next save. |
+| `SelectedRoots` | chosen on first run | newline-separated absolute paths to index (mounts or folders). Stored as chosen, normalized (canonical, sorted, no duplicates). Nested entries are kept; the scanner and monitors collapse them when used, by what is mounted then, so a superset and its subset on one mount are never both indexed, and a nested mount (a separate `/home` under `/`) is still indexed (§18, ADR-0017). `Load()` normalizes in memory only; the file catches up on the next save. |
 | `ExcludedPaths` | see §12.3 | newline-separated excluded path prefixes |
 | `ReindexIntervalHours` | `48` | staleness threshold; `0` = manual only |
 | `UseRegex` | `0` | RE2 regex search |
@@ -770,7 +775,9 @@ Each milestone should compile, pass tests, and be committed. TDD where practical
 > refresh, double-click opens (`docs/adr/0015`; CHANGELOG [Unreleased]); then index
 > correctness under live changes: no duplicate rows, renames keep metadata, folder moves
 > without ghosts, changes kept through rebuilds, in-memory path index (`docs/adr/0016`),
-> watcher fixes (recreated folders, overflow, kernel-limit reserve).
+> watcher fixes (recreated folders, overflow, kernel-limit reserve); walks stop at mounts,
+> not device changes: subvolumes indexed, snapshots and bind mounts not entered, `/` plus a
+> separate `/home` both indexed (`docs/adr/0017`).
 > See `CLAUDE.md` for the workflow conventions (TDD discipline, subagent parallelization,
 > verification requirements) that apply to every remaining milestone.
 
@@ -885,7 +892,10 @@ ADRs in `docs/adr/`; the rest are folded directly into the relevant section abov
     forced the scanner to crawl the whole-filesystem superset. Collapsing is silent (dropped
     entries are not surfaced as an error). Bind-mount / hardlink double-listing (same inode,
     two unrelated paths) is a known, documented limitation -- not handled, as it needs a
-    global inode set on the scan hot path. The first-run dialog no longer pre-checks `/`
+    global inode set on the scan hot path. *(Amended 2026-12-09 by ADR-0017: `SelectedRoots` is stored as
+    chosen and collapsed only where used (scanner, monitors), by what is mounted then; a
+    nested root is dropped only when the outer root's walk reaches it, so one on another
+    mount, like a separate `/home` under `/`, is kept. Bind mounts are no longer entered.)* The first-run dialog no longer pre-checks `/`
     (§19) -- only the mount containing `$HOME` -- so the default install indexes the user's
     files, not the entire filesystem.
 

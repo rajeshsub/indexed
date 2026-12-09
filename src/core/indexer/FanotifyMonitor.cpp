@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -119,6 +120,23 @@ std::string JoinPath(const std::string& dirPath, const std::string& name) {
 
 }  // namespace
 
+bool PathNamesDirectoryOnMount(const std::string& path, int dirFd, int mountFd) {
+    constexpr unsigned int kMask = STATX_INO | STATX_MNT_ID;
+    struct statx atPath{};
+    struct statx dir{};
+    struct statx mount{};
+    if (statx(AT_FDCWD, path.c_str(), AT_SYMLINK_NOFOLLOW, kMask, &atPath) != 0 ||
+        statx(dirFd, "", AT_EMPTY_PATH, kMask, &dir) != 0 ||
+        statx(mountFd, "", AT_EMPTY_PATH, kMask, &mount) != 0) {
+        return false;
+    }
+    const bool mountIdsKnown =
+        (atPath.stx_mask & STATX_MNT_ID) != 0 && (mount.stx_mask & STATX_MNT_ID) != 0;
+    return atPath.stx_ino == dir.stx_ino && atPath.stx_dev_major == dir.stx_dev_major &&
+           atPath.stx_dev_minor == dir.stx_dev_minor &&
+           (!mountIdsKnown || atPath.stx_mnt_id == mount.stx_mnt_id);
+}
+
 std::string ProcFdFileHandleResolver::ResolveDirPath(int mountFd,
                                                      const struct file_handle* handle) const {
     if (handle == nullptr) {
@@ -135,12 +153,19 @@ std::string ProcFdFileHandleResolver::ResolveDirPath(int mountFd,
 
     char resolved[PATH_MAX];
     ssize_t len = readlink(procPath, resolved, sizeof(resolved) - 1);
-    close(fd);
     if (len < 0) {
+        close(fd);
         return "";
     }
     resolved[len] = '\0';
-    return std::string(resolved);
+    std::string path(resolved);
+    // Another subvolume or mount of this filesystem: not this root's to
+    // report (docs/adr/0017).
+    if (!PathNamesDirectoryOnMount(path, fd, mountFd)) {
+        path.clear();
+    }
+    close(fd);
+    return path;
 }
 
 FanotifyMonitor::FanotifyMonitor() : resolver_(std::make_shared<ProcFdFileHandleResolver>()) {}
@@ -165,13 +190,15 @@ bool FanotifyMonitor::IsAvailable(const std::string& root) const {
     // FAN_MARK_FILESYSTEM (whole-filesystem marks, as StartMonitoring uses)
     // requires CAP_SYS_ADMIN even in the post-5.9 unprivileged-listener
     // world; this is where an unprivileged caller genuinely fails with
-    // EPERM. Mark and immediately unmark `root` as a real, minimal probe
-    // (closing fd also drops any leftover mark, so this is transient either
-    // way).
-    bool marked = fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_CREATE, AT_FDCWD,
+    // EPERM. A btrfs subvolume other than the top-level one may refuse it
+    // too (EXDEV), and the helper then falls back to inotify. Mark and
+    // immediately unmark `root` with the very mark StartMonitoring makes, so
+    // the probe can't pass where the real mark would fail (closing fd also
+    // drops any leftover mark, so this is transient either way).
+    bool marked = fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, kEventMask, AT_FDCWD,
                                 root.c_str()) == 0;
     if (marked) {
-        fanotify_mark(fd, FAN_MARK_REMOVE | FAN_MARK_FILESYSTEM, FAN_CREATE, AT_FDCWD,
+        fanotify_mark(fd, FAN_MARK_REMOVE | FAN_MARK_FILESYSTEM, kEventMask, AT_FDCWD,
                       root.c_str());
     }
     close(fd);

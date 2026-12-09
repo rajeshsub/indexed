@@ -361,6 +361,9 @@ bool Indexer::AddPathAndSubtree(const std::string& path) {
     ScanOptions options;
     options.rootPaths = {path};
     options.excludedPaths = liveExcludedPaths_;
+    // Walked only where a scan would enter it: a snapshot moved in stays a
+    // folder (docs/adr/0017).
+    options.rootsAreSelected = false;
     // Stops with monitoring, so a large folder moved in never holds up a
     // stop (or the app's exit) until it has been walked.
     const std::atomic<bool> neverCancelled{false};

@@ -130,6 +130,9 @@ private:
 
     void IndexLivePath(size_t index);
     void UnindexLivePath(size_t index);
+    // The same, with the path's hash already computed (hash once per call).
+    std::optional<size_t> FindByHashedPath(std::string_view path, uint64_t hash) const;
+    void UnindexHashedPath(size_t index, uint64_t hash);
     std::string_view PathAt(size_t index) const;
 };
 

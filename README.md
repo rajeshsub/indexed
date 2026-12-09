@@ -43,6 +43,13 @@ millions of files. It is a feature-for-feature Linux port of
   skipped during scanning and are not searchable. This is a deliberate policy applied
   consistently, including to explicitly configured index roots (see
   `docs/adr/0002-directory-walk-scanning-strategy.md`)
+- **Mounts, btrfs subvolumes and snapshots** -- indexing stays on the mount of each
+  indexed folder: another filesystem or a bind mount inside it is listed as a folder but
+  not entered (add it as a folder of its own to index it; `/` and a separately mounted
+  `/home` can both be indexed). Nested btrfs subvolumes are ordinary folders and are
+  indexed; read-only subvolumes (snapper or btrbk snapshots) are listed but not searched
+  into, so a file doesn't show up once per snapshot. Live updates follow the same rules
+  (see `docs/adr/0017-walks-stop-at-mounts.md`)
 - **Context menu** -- open file, open containing folder, copy full path, copy filename,
   cut (move), delete (to Trash), drag-and-drop out to file managers
 - **Smart exclusions** -- pseudo-filesystems, container storage, and Flatpak data are
@@ -150,7 +157,7 @@ works fully, falling back to unprivileged `inotify` watches per indexed root.
 `inotify` needs one watch per folder, and `fs.inotify.max_user_watches` is a single
 limit shared by every program you run (desktop, file managers, editors, sync clients).
 So unelevated `indexed` watches only the folders it indexes (Excluded folders, other
-filesystems and symlinks are skipped) and never takes more than half of that limit. If
+mounts, snapshots and symlinks are skipped) and never takes more than half of that limit. If
 your indexed folders need more than that, the folders past the cap get **no live
 updates**: the status bar shows "live updates partial (N folders watched)", changes in
 the unwatched folders appear at the next Automatic Reindex or Index > Rebuild Index
@@ -159,8 +166,8 @@ filesystem) lifts the limit. Raising `fs.inotify.max_user_watches` also helps; `
 reads it at startup (see `docs/adr/0015-live-monitoring-scope-and-refresh.md`).
 
 If other programs have already used up the system limit before `indexed` reaches its
-half, `indexed` gives back a tenth of its share (the most recently watched folders) and
-stays below that, so the desktop doesn't start asking you to raise the limit; those
+half, `indexed` gives back a tenth of its share (the most recently watched folders,
+taken from every indexed root if one alone doesn't hold enough) and stays below that, so the desktop doesn't start asking you to raise the limit; those
 folders then count as unwatched. "Live updates partial" also appears when the system
 drops change notifications because they arrived faster than they could be read, when a
 root can't be watched or goes away, and briefly at startup while the folders are being

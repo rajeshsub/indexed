@@ -7,6 +7,7 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+#include "platform/WalkBoundary.h"
 #include "settings/PathUtils.h"
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -35,13 +37,13 @@ std::string JoinPath(const std::string& dir, std::string_view name) {
     return dir + "/" + std::string(name);
 }
 
-// One pending directory to walk. `allowedDev` is the st_dev boundary its
-// direct children are compared against: children on a different device are
-// a mount point and are pruned (entry still emitted, not descended into)
-// unless that child is itself one of the caller's selected roots.
+// One pending directory to walk, with its own device: a child directory on
+// another device is a btrfs subvolume or a mount point, which the walk
+// boundary tells apart (docs/adr/0017). A child the walk does not enter is
+// still emitted.
 struct DirJob {
     std::string path;
-    dev_t allowedDev;
+    dev_t dev;
 };
 
 // Shared work queue draining directory jobs across worker threads. This is a
@@ -80,6 +82,11 @@ public:
             }
             cv_.wait_for(lock, kQueuePollInterval);
         }
+    }
+
+    size_t Pending() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return jobs_.size();
     }
 
     void Done() {
@@ -128,10 +135,11 @@ void EmitFileEntry(const std::string& fullPath, const struct statx& stx,
     onEntry(MakeFileEntry(fullPath, stx));
 }
 
-void ProcessDirectory(const DirJob& job, const std::vector<std::string>& canonicalRoots,
-                      const std::vector<std::string>& excludedNormalized, DirectoryQueue& queue,
-                      const ScanCallback& onEntry, const ProgressCallback& onProgress,
-                      std::atomic<uint64_t>& filesFound, const std::atomic<bool>& cancelToken) {
+// `onQueued` (may be empty) runs after each subdirectory is queued.
+void ProcessDirectory(const DirJob& job, const std::vector<std::string>& excludedNormalized,
+                      DirectoryQueue& queue, const ScanCallback& onEntry,
+                      const ProgressCallback& onProgress, std::atomic<uint64_t>& filesFound,
+                      const std::atomic<bool>& cancelToken, const std::function<void()>& onQueued) {
     int fd = open(job.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         return;
@@ -180,12 +188,12 @@ void ProcessDirectory(const DirJob& job, const std::vector<std::string>& canonic
             EmitFileEntry(childPath, stx, onEntry);
             filesFound.fetch_add(1, std::memory_order_relaxed);
 
-            if (isDir) {
-                dev_t childDev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
-                bool isExplicitRoot = std::find(canonicalRoots.begin(), canonicalRoots.end(),
-                                                childPath) != canonicalRoots.end();
-                if (isExplicitRoot || childDev == job.allowedDev) {
-                    queue.Push(DirJob{childPath, isExplicitRoot ? childDev : job.allowedDev});
+            // A mount point, even one the user selected, is never entered
+            // here: a selected one is walked as a root of its own.
+            if (isDir && WalkEntersChild(fd, entry->d_name, stx, job.dev)) {
+                queue.Push(DirJob{childPath, StatxDevice(stx)});
+                if (onQueued) {
+                    onQueued();
                 }
             }
         }
@@ -204,9 +212,10 @@ bool WalkScanner::FastScanAvailable(const std::string& /*root*/) const {
 void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
                        ProgressCallback onProgress, const std::atomic<bool>& cancelToken) {
     // Defensive: callers should already pass a collapsed list (Settings
-    // enforces it), but WalkScanner is a public API -- drop redundant nested
-    // roots here too so "/" plus "/home" can never double-emit
-    // (indexed-plan.md §7.1, §18). CollapseRedundantRoots already
+    // enforces it), but WalkScanner is a public API -- drop nested roots a
+    // walk of another root reaches, so nothing is emitted twice
+    // (indexed-plan.md §7.1, §18). One on another mount (/home inside /) is
+    // kept and walked on its own. CollapseRedundantRoots already
     // canonicalizes each survivor.
     std::vector<std::string> canonicalRoots = CollapseRedundantRoots(options.rootPaths);
 
@@ -237,31 +246,38 @@ void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
             onProgress(filesFound.load(std::memory_order_relaxed), root);
             continue;
         }
-        dev_t rootDev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
-        queue.Push(DirJob{root, rootDev});
-    }
-    unsigned int workerCount = std::thread::hardware_concurrency();
-    if (workerCount == 0) {
-        workerCount = 1;
+        if (!options.rootsAreSelected && !WalkEntersPath(root)) {
+            continue;  // e.g. a snapshot moved in: listed by the caller, never entered
+        }
+        queue.Push(DirJob{root, StatxDevice(stx)});
     }
 
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount);
-    for (unsigned int i = 0; i < workerCount; ++i) {
-        workers.emplace_back([&]() {
-            while (true) {
-                std::optional<DirJob> job = queue.Pop(cancelToken);
-                if (!job.has_value()) {
-                    break;
-                }
-                ProcessDirectory(*job, canonicalRoots, excludedNormalized, queue, onEntry,
-                                 onProgress, filesFound, cancelToken);
-                queue.Done();
-            }
-        });
+    // The calling thread walks; helpers join as soon as directories queue up
+    // (even while it is still listing a large one), so a small walk (a folder
+    // moved in while monitoring) starts no thread. Only the calling thread
+    // starts helpers.
+    const size_t maxHelpers = std::max(1U, std::thread::hardware_concurrency()) - 1;
+    const std::function<void()> noHelpers;
+    const auto helperLoop = [&] {
+        while (std::optional<DirJob> job = queue.Pop(cancelToken)) {
+            ProcessDirectory(*job, excludedNormalized, queue, onEntry, onProgress, filesFound,
+                             cancelToken, noHelpers);
+            queue.Done();
+        }
+    };
+    std::vector<std::thread> helpers;
+    const std::function<void()> startHelpers = [&] {
+        if (helpers.size() < maxHelpers && queue.Pending() > helpers.size()) {
+            helpers.emplace_back(helperLoop);
+        }
+    };
+    while (std::optional<DirJob> job = queue.Pop(cancelToken)) {
+        ProcessDirectory(*job, excludedNormalized, queue, onEntry, onProgress, filesFound,
+                         cancelToken, startHelpers);
+        queue.Done();
     }
-    for (auto& worker : workers) {
-        worker.join();
+    for (auto& helper : helpers) {
+        helper.join();
     }
 }
 

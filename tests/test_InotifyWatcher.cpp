@@ -1,11 +1,10 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
-#include <sched.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
+#include "FsFixtures.h"
 #include "indexer/InotifyWatcher.h"
 #include <algorithm>
 #include <atomic>
@@ -27,6 +26,9 @@ using indexed::InotifyWatchBudget;
 using indexed::InotifyWatcher;
 using indexed::MonitorCoverage;
 using indexed::MonitorRequest;
+using indexed::testing::kNamespaceUnavailable;
+using indexed::testing::RunInUserNamespace;
+using indexed::testing::WriteProcFile;
 
 namespace {
 
@@ -964,23 +966,9 @@ TEST(InotifyWatcher, RootThatCannotBeWatchedReportsCoverageIncomplete) {
 // other programs can watch again. Runs in a child process in its own user
 // namespace, where max_inotify_watches can be lowered without privilege.
 TEST(InotifyWatcher, KernelLimitReachedGivesBackAReserveOfWatches) {
-    constexpr int kSkip = 77;
-    const uid_t uid = getuid();
-    const gid_t gid = getgid();
-    const pid_t child = fork();
-    ASSERT_GE(child, 0);
-    if (child == 0) {
-        const auto writeFile = [](const char* path, const std::string& text) {
-            std::ofstream out(path);
-            out << text;
-            out.flush();
-            return static_cast<bool>(out);
-        };
-        if (unshare(CLONE_NEWUSER) != 0 || !writeFile("/proc/self/setgroups", "deny") ||
-            !writeFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1") ||
-            !writeFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1") ||
-            !writeFile("/proc/sys/user/max_inotify_watches", "50")) {
-            _exit(kSkip);
+    const int status = RunInUserNamespace(0, [] {
+        if (!WriteProcFile("/proc/sys/user/max_inotify_watches", "50")) {
+            return kNamespaceUnavailable;
         }
         TempDir tempDir;
         for (int i = 0; i < 80; ++i) {
@@ -1007,15 +995,12 @@ TEST(InotifyWatcher, KernelLimitReachedGivesBackAReserveOfWatches) {
         watcher.StartMonitoring(request, stopToken);
         std::error_code ec;
         fs::remove_all(tempDir.Path(), ec);
-        _exit(result);
-    }
-    int status = 0;
-    ASSERT_EQ(waitpid(child, &status, 0), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    if (WEXITSTATUS(status) == kSkip) {
+        return result;
+    });
+    if (status == kNamespaceUnavailable) {
         GTEST_SKIP() << "user namespaces unavailable";
     }
-    EXPECT_EQ(WEXITSTATUS(status), 0);
+    EXPECT_EQ(status, 0);
 }
 
 // R13 (review): `rm -rf` of a watched tree reports each folder's contents
@@ -1070,4 +1055,145 @@ TEST(InotifyWatcher, RootRemovedEndsMonitoringReportedIncomplete) {
     monitoring.join();
     EXPECT_TRUE(ended);
     EXPECT_FALSE(coverage.Snapshot().back().complete);
+}
+
+// ---- Walk boundary (docs/adr/0017) and the shared reserve ----
+
+// T5: a nested btrfs subvolume is a folder to the user, so it is watched.
+TEST(InotifyWatcher, NestedSubvolumeIsWatched) {
+    indexed::testing::BtrfsScratch scratch;
+    if (scratch.Path().empty()) {
+        GTEST_SKIP() << "the build directory is not on btrfs";
+    }
+    const std::string sub = scratch.Path() + "/sub";
+    ASSERT_TRUE(scratch.MakeSubvolume(sub));
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, scratch.Path(), collector);
+    WaitUntilWatcherReady(scratch.Path(), collector);
+
+    WriteFile(sub + "/x.txt", "x");
+    EXPECT_TRUE(WaitFor(
+        [&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, sub + "/x.txt"); }));
+}
+
+// T6: a bind mount inside the root is not entered, so a change in its source
+// is reported once, under its real path.
+TEST(InotifyWatcher, BindMountIsNotWatchedAndChangesKeepTheirRealPath) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string root = tempDir.Path();
+    // One view made before the source and one after, so one of them is
+    // listed after the source whatever order the filesystem lists in.
+    fs::create_directories(root + "/view1");
+    fs::create_directories(root + "/source");
+    fs::create_directories(root + "/view2");
+
+    const int result = indexed::testing::RunWithPrivateMounts([&] {
+        if (!indexed::testing::BindMount(root + "/source", root + "/view1") ||
+            !indexed::testing::BindMount(root + "/source", root + "/view2")) {
+            return indexed::testing::kNamespaceUnavailable;
+        }
+        InotifyWatcher watcher;
+        EventCollector collector;
+        MonitorSession session(watcher, root, collector);
+        WaitUntilWatcherReady(root + "/source", collector);
+        WriteFile(root + "/source/new.txt", "x");
+        const bool reported = WaitFor([&] {
+            return HasEvent(collector.Snapshot(), FileChangeType::Added, root + "/source/new.txt");
+        });
+        const auto events = collector.Snapshot();
+        return reported && !HasEventUnder(events, root + "/view1") &&
+                       !HasEventUnder(events, root + "/view2")
+                   ? 0
+                   : 1;
+    });
+    if (result == indexed::testing::kNamespaceUnavailable) {
+        GTEST_SKIP() << "user and mount namespaces unavailable";
+    }
+    EXPECT_EQ(result, 0);
+}
+
+// T17: while coverage is partial, the watched count follows the tree.
+TEST(InotifyWatcher, WatchedCountIsReportedAgainWhenItChangesWhilePartial) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    fs::create_directories(tempDir.Path() + "/a/b/c/d");
+
+    auto budget = std::make_shared<InotifyWatchBudget>(3);  // root, a, b
+    InotifyWatcher watcher(budget);
+    EventCollector collector;
+    CoverageCollector coverage;
+    MonitorSession session(watcher, tempDir.Path(), collector, {},
+                           [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+    ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+    ASSERT_EQ(coverage.Snapshot().front().watchedDirectories, 3u);
+
+    fs::remove_all(tempDir.Path() + "/a");
+    EXPECT_TRUE(WaitFor(
+        [&] {
+            const auto reports = coverage.Snapshot();
+            return !reports.empty() && !reports.back().complete &&
+                   reports.back().watchedDirectories == 1;
+        },
+        std::chrono::seconds(5)));
+}
+
+// T14: when the kernel's limit runs out in a root holding few watches, the
+// other roots give back the rest of the reserve. Runs in a user namespace,
+// where max_inotify_watches can be lowered without privilege.
+TEST(InotifyWatcher, KernelLimitReserveIsSharedAcrossRoots) {
+    const int status = RunInUserNamespace(0, [] {
+        if (!WriteProcFile("/proc/sys/user/max_inotify_watches", "50")) {
+            return kNamespaceUnavailable;
+        }
+        int result = 1;
+        {
+            TempDir big;
+            TempDir small;
+            for (int i = 0; i < 40; ++i) {
+                fs::create_directories(big.Path() + "/d" + std::to_string(i));
+            }
+            for (int i = 0; i < 30; ++i) {
+                fs::create_directories(small.Path() + "/d" + std::to_string(i));
+            }
+            // Reserve: a tenth of 200 = 20 watches.
+            auto budget = std::make_shared<InotifyWatchBudget>(200);
+            InotifyWatcher bigWatcher(budget);
+            InotifyWatcher smallWatcher(budget);
+            EventCollector bigEvents;
+            EventCollector smallEvents;
+            CoverageCollector bigCoverage;
+            {
+                MonitorSession bigSession(
+                    bigWatcher, big.Path(), bigEvents, {},
+                    [&](const MonitorCoverage& c) { bigCoverage.OnCoverage(c); });
+                if (WaitFor([&] { return budget->InUse() == 41; })) {
+                    MonitorSession smallSession(smallWatcher, small.Path(), smallEvents);
+                    // The small root hits the kernel limit with 9 watches and can
+                    // give back 8; the big root gives back the other 12.
+                    const bool shared = WaitFor(
+                        [&] {
+                            const auto reports = bigCoverage.Snapshot();
+                            return budget->InUse() == 30 && budget->Limit() == 30 &&
+                                   !reports.empty() && !reports.back().complete;
+                        },
+                        std::chrono::seconds(5));
+                    const int probe = inotify_init1(IN_CLOEXEC);
+                    const bool kernelHasRoom =
+                        probe >= 0 && inotify_add_watch(probe, big.Path().c_str(), IN_CREATE) >= 0;
+                    if (probe >= 0) {
+                        close(probe);
+                    }
+                    result = shared && kernelHasRoom ? 0 : 2;
+                }
+            }
+        }
+        return result;
+    });
+    if (status == kNamespaceUnavailable) {
+        GTEST_SKIP() << "user namespaces unavailable";
+    }
+    EXPECT_EQ(status, 0);
 }

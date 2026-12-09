@@ -72,4 +72,33 @@ size_t InotifyWatchBudget::InUse() const {
     return inUse_.load();
 }
 
+void InotifyWatchBudget::JoinSession() {
+    std::lock_guard<std::mutex> lock(giveBackMutex_);
+    ++sessions_;
+}
+
+void InotifyWatchBudget::LeaveSession() {
+    std::lock_guard<std::mutex> lock(giveBackMutex_);
+    sessions_ -= std::min<size_t>(sessions_, 1);
+    if (sessions_ == 0) {
+        owed_ = 0;
+    }
+}
+
+void InotifyWatchBudget::RequestGiveBack(size_t count, size_t heldByCaller) {
+    std::lock_guard<std::mutex> lock(giveBackMutex_);
+    // Every other watcher keeps its root's watch.
+    const size_t heldByOthers = InUse() - std::min(InUse(), heldByCaller);
+    const size_t otherRoots = sessions_ > 0 ? sessions_ - 1 : 0;
+    const size_t payable = heldByOthers - std::min(heldByOthers, otherRoots);
+    owed_ = std::min(owed_ + count, payable);
+}
+
+size_t InotifyWatchBudget::TakeGiveBack(size_t max) {
+    std::lock_guard<std::mutex> lock(giveBackMutex_);
+    const size_t taken = std::min(owed_, max);
+    owed_ -= taken;
+    return taken;
+}
+
 }  // namespace indexed

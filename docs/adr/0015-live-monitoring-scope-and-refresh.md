@@ -148,7 +148,13 @@ Decided with the developer in a `/grill-me` round on 2026-12-09: **b** in each t
 - In elevated mode `FAN_MARK_FILESYSTEM` also reports changes inside nested btrfs
   subvolumes, which `WalkScanner` does not descend into (another `st_dev`), and
   `MonitorScope` does not check devices; such changes are added live although a scan
-  would skip them. Not yet decided whether to match the scan or the monitor.
+  would skip them. Decided in ADR-0017: walks stop at mounts, not at device changes, so
+  the scan now enters writable subvolumes, and the scan and every monitor follow one
+  rule.
+- When the kernel limit runs out in a root holding too few watches to give back its
+  share, the other roots' watchers give back the rest on their next pass (within
+  150 ms). While coverage is partial, the watched-folder count is reported again when it
+  changes, at most once a second.
 - Fewer events means fewer tombstones between rebuilds (ADR-0007's reclamation policy is
   unchanged: rebuild only).
 

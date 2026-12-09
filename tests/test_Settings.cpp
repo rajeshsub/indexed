@@ -178,51 +178,79 @@ TEST(Settings, MultipleRootsAndExcludedPathsSurviveNewlineJoinRoundTrip) {
     std::filesystem::remove(path);
 }
 
-TEST(Settings, SetSelectedRootsCollapsesRedundantNestedEntries) {
+TEST(Settings, SetSelectedRootsKeepsNestedEntriesAndDropsDuplicates) {
     Settings settings(TempFilePath("collapse_setter"), "/home/testuser");
     ASSERT_TRUE(settings.Load());
 
-    settings.SetSelectedRoots({"/", "/home", "/home/testuser/projects"});
+    settings.SetSelectedRoots(
+        {"/no-such-root/home", "/no-such-root", "/no-such-root/home/", "/no-such-root"});
 
-    // "/" absorbs everything nested -> only "/" survives.
-    EXPECT_EQ(settings.SelectedRoots(), (std::vector<std::string>{"/"}));
+    EXPECT_EQ(settings.SelectedRoots(),
+              (std::vector<std::string>{"/no-such-root", "/no-such-root/home"}));
 }
 
-TEST(Settings, LoadCollapsesRedundantRootsFromHandEditedConf) {
+// T10, revised after review (docs/adr/0017): whether a nested root is
+// redundant depends on what is mounted when it is used, so the selection is
+// stored as chosen. A drive's mount point is a plain folder while the drive
+// is unplugged; collapsing then would lose the drive for good on the next
+// save.
+TEST(Settings, NestedRootSurvivesSaveAndLoadWhateverIsMounted) {
+    const std::string base = ::testing::TempDir() + "indexed_test_settings_mount_" +
+                             std::to_string(static_cast<long>(getpid()));
+    std::filesystem::remove_all(base);
+    ASSERT_TRUE(std::filesystem::create_directories(base + "/media/usb"));
+    const std::string confPath = TempFilePath("nested_mount");
+    std::filesystem::remove(confPath);
+    const std::vector<std::string> both{base, base + "/media/usb"};
+
+    Settings saved(confPath, "/home/testuser");
+    ASSERT_TRUE(saved.Load());
+    saved.SetSelectedRoots(both);
+    EXPECT_EQ(saved.SelectedRoots(), both);
+    ASSERT_TRUE(saved.Save());
+    Settings loaded(confPath, "/home/testuser");
+    ASSERT_TRUE(loaded.Load());
+    EXPECT_EQ(loaded.SelectedRoots(), both);
+
+    std::filesystem::remove(confPath);
+    std::filesystem::remove_all(base);
+}
+
+TEST(Settings, LoadNormalizesRootsFromHandEditedConf) {
     const std::string path = TempFilePath("collapse_on_load");
     std::filesystem::remove(path);
 
     {
         std::ofstream conf(path);
-        conf << "SelectedRoots=/mnt/data\\n/mnt/data/sub\n";
+        conf << "SelectedRoots=/mnt/data/sub/\\n/mnt/data\\n/mnt/data/sub\n";
     }
 
     Settings settings(path, "/home/testuser");
     ASSERT_TRUE(settings.Load());
-    EXPECT_EQ(settings.SelectedRoots(), (std::vector<std::string>{"/mnt/data"}));
+    EXPECT_EQ(settings.SelectedRoots(), (std::vector<std::string>{"/mnt/data", "/mnt/data/sub"}));
 
     // Load must not have rewritten the file -- disk catches up only on Save().
     std::ifstream check(path);
     std::string contents((std::istreambuf_iterator<char>(check)), std::istreambuf_iterator<char>());
-    EXPECT_NE(contents.find("/mnt/data\\n/mnt/data/sub"), std::string::npos);
+    EXPECT_NE(contents.find("/mnt/data/sub/\\n/mnt/data\\n/mnt/data/sub"), std::string::npos);
 
     std::filesystem::remove(path);
 }
 
-TEST(Settings, SaveThenLoadPersistsCollapsedRootList) {
+TEST(Settings, SaveThenLoadPersistsTheNormalizedRootList) {
     const std::string path = TempFilePath("collapse_roundtrip");
     std::filesystem::remove(path);
 
     {
         Settings settings(path, "/home/testuser");
         ASSERT_TRUE(settings.Load());
-        settings.SetSelectedRoots({"/srv", "/srv/a", "/srv/b"});
+        settings.SetSelectedRoots({"/srv/b/", "/srv", "/srv/a", "/srv"});
         ASSERT_TRUE(settings.Save());
     }
     {
         Settings settings(path, "/home/testuser");
         ASSERT_TRUE(settings.Load());
-        EXPECT_EQ(settings.SelectedRoots(), (std::vector<std::string>{"/srv"}));
+        EXPECT_EQ(settings.SelectedRoots(), (std::vector<std::string>{"/srv", "/srv/a", "/srv/b"}));
     }
 
     std::filesystem::remove(path);

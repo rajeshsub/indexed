@@ -49,6 +49,8 @@ add_library(indexed_core STATIC
     platform/MountEnumerator.cpp
     platform/Elevation.h
     platform/Elevation.cpp
+    platform/WalkBoundary.h
+    platform/WalkBoundary.cpp
     settings/IniFile.h
     settings/IniFile.cpp
     settings/PathUtils.h

@@ -1,13 +1,17 @@
 #include <gtest/gtest.h>
 
+#include "FsFixtures.h"
 #include "indexer/WalkScanner.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -473,4 +477,217 @@ TEST(WalkScanner, StatPathReturnsNothingForAMissingPathOrASymlink) {
     EXPECT_FALSE(scanner.StatPath(tempDir.Path() + "/missing.txt").has_value());
     EXPECT_FALSE(scanner.StatPath(link).has_value());
     EXPECT_TRUE(scanner.StatPath(target).has_value());  // the guard above isn't vacuous
+}
+
+namespace {
+
+// Every path in the order emitted, duplicates kept, and the threads that
+// emitted them.
+class RecordingSink {
+public:
+    void OnEntry(const FileEntry& entry) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        paths_.push_back(entry.path);
+        threads_.insert(std::this_thread::get_id());
+    }
+    size_t CountOf(const std::string& path) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<size_t>(std::count(paths_.begin(), paths_.end(), path));
+    }
+    size_t Total() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return paths_.size();
+    }
+    std::set<std::thread::id> Threads() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return threads_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> paths_;
+    std::set<std::thread::id> threads_;
+};
+
+void ScanInto(const ScanOptions& options, RecordingSink& sink) {
+    WalkScanner scanner;
+    std::atomic<bool> cancel{false};
+    scanner.Scan(
+        options, [&](const FileEntry& entry) { sink.OnEntry(entry); },
+        [](uint64_t, const std::string&) {}, cancel);
+}
+
+void WriteText(const std::string& path) {
+    std::ofstream(path) << "x";
+}
+
+}  // namespace
+
+// T2 (docs/adr/0017): a nested btrfs subvolume is a folder to the user.
+TEST(WalkScanner, FilesInANestedSubvolumeAreIndexed) {
+    indexed::testing::BtrfsScratch scratch;
+    if (scratch.Path().empty()) {
+        GTEST_SKIP() << "the build directory is not on btrfs";
+    }
+    ASSERT_TRUE(scratch.MakeSubvolume(scratch.Path() + "/sub"));
+    fs::create_directories(scratch.Path() + "/sub/inner");
+    WriteText(scratch.Path() + "/sub/inner/f.txt");
+
+    RecordingSink sink;
+    ScanOptions options;
+    options.rootPaths = {scratch.Path()};
+    ScanInto(options, sink);
+    EXPECT_EQ(sink.CountOf(scratch.Path() + "/sub"), 1u);
+    EXPECT_EQ(sink.CountOf(scratch.Path() + "/sub/inner/f.txt"), 1u);
+}
+
+// T3: a read-only subvolume (a snapshot) is listed but not searched into.
+TEST(WalkScanner, ReadOnlySubvolumeIsListedButNotEntered) {
+    indexed::testing::BtrfsScratch scratch;
+    if (scratch.Path().empty()) {
+        GTEST_SKIP() << "the build directory is not on btrfs";
+    }
+    const std::string snap = scratch.Path() + "/snap";
+    ASSERT_TRUE(scratch.MakeSubvolume(snap));
+    WriteText(snap + "/f.txt");
+    ASSERT_TRUE(indexed::testing::SetSubvolumeReadOnly(snap, true));
+
+    RecordingSink sink;
+    ScanOptions options;
+    options.rootPaths = {scratch.Path()};
+    ScanInto(options, sink);
+    EXPECT_EQ(sink.CountOf(snap), 1u);
+    EXPECT_EQ(sink.CountOf(snap + "/f.txt"), 0u);
+}
+
+// T4: a bind mount inside a root shows files that already have a path there;
+// it is listed as a folder but its contents are not indexed a second time.
+TEST(WalkScanner, BindMountInsideARootIsListedButNotEnteredAgain) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string root = tempDir.Path();
+    fs::create_directories(root + "/source");
+    fs::create_directories(root + "/view");
+    WriteText(root + "/source/f.txt");
+
+    const int result = indexed::testing::RunWithPrivateMounts([&] {
+        if (!indexed::testing::BindMount(root + "/source", root + "/view")) {
+            return indexed::testing::kNamespaceUnavailable;
+        }
+        RecordingSink sink;
+        ScanOptions options;
+        options.rootPaths = {root};
+        ScanInto(options, sink);
+        return sink.CountOf(root + "/source/f.txt") == 1 && sink.CountOf(root + "/view") == 1 &&
+                       sink.CountOf(root + "/view/f.txt") == 0
+                   ? 0
+                   : 1;
+    });
+    if (result == indexed::testing::kNamespaceUnavailable) {
+        GTEST_SKIP() << "user and mount namespaces unavailable";
+    }
+    EXPECT_EQ(result, 0);
+}
+
+// T9: a selected root that is its own mount, inside another selected root
+// (like /home inside /), is indexed, and nothing is indexed twice.
+TEST(WalkScanner, SelectedRootOnAnotherMountInsideARootIsIndexedOnce) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string root = tempDir.Path();
+    fs::create_directories(root + "/m");
+    WriteText(root + "/a.txt");
+
+    const int result = indexed::testing::RunWithPrivateMounts([&] {
+        if (!indexed::testing::MountTmpfs(root + "/m")) {
+            return indexed::testing::kNamespaceUnavailable;
+        }
+        fs::create_directories(root + "/m/inner");
+        WriteText(root + "/m/inner/b.txt");
+        RecordingSink sink;
+        ScanOptions options;
+        options.rootPaths = {root, root + "/m"};
+        ScanInto(options, sink);
+        const int failed = !(sink.CountOf(root + "/a.txt") == 1 && sink.CountOf(root + "/m") == 1 &&
+                             sink.CountOf(root + "/m/inner") == 1 &&
+                             sink.CountOf(root + "/m/inner/b.txt") == 1 && sink.Total() == 4);
+        return failed;
+    });
+    if (result == indexed::testing::kNamespaceUnavailable) {
+        GTEST_SKIP() << "user and mount namespaces unavailable";
+    }
+    EXPECT_EQ(result, 0);
+}
+
+// T7 (scanner side): a walk root the user did not select (a folder moved in
+// while monitoring) is entered only where a walk from its parent would be.
+TEST(WalkScanner, UnselectedRootIsEnteredOnlyWhereAWalkWould) {
+    indexed::testing::BtrfsScratch scratch;
+    if (scratch.Path().empty()) {
+        GTEST_SKIP() << "the build directory is not on btrfs";
+    }
+    const std::string sub = scratch.Path() + "/sub";
+    const std::string snap = scratch.Path() + "/snap";
+    ASSERT_TRUE(scratch.MakeSubvolume(sub));
+    ASSERT_TRUE(scratch.MakeSubvolume(snap));
+    WriteText(sub + "/f.txt");
+    WriteText(snap + "/f.txt");
+    ASSERT_TRUE(indexed::testing::SetSubvolumeReadOnly(snap, true));
+
+    RecordingSink subSink;
+    ScanOptions subOptions;
+    subOptions.rootPaths = {sub};
+    subOptions.rootsAreSelected = false;
+    ScanInto(subOptions, subSink);
+    EXPECT_EQ(subSink.CountOf(sub + "/f.txt"), 1u);
+
+    RecordingSink snapSink;
+    ScanOptions snapOptions;
+    snapOptions.rootPaths = {snap};
+    snapOptions.rootsAreSelected = false;
+    ScanInto(snapOptions, snapSink);
+    EXPECT_EQ(snapSink.Total(), 0u);
+
+    // A selected root is the user's choice and is always walked.
+    RecordingSink selectedSink;
+    ScanOptions selectedOptions;
+    selectedOptions.rootPaths = {snap};
+    ScanInto(selectedOptions, selectedSink);
+    EXPECT_EQ(selectedSink.CountOf(snap + "/f.txt"), 1u);
+}
+
+// T18: a small walk (a folder moved in while monitoring) starts no threads.
+TEST(WalkScanner, FolderWithoutSubfoldersIsWalkedOnTheCallingThread) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    for (int i = 0; i < 20; ++i) {
+        WriteText(tempDir.Path() + "/f" + std::to_string(i));
+    }
+    RecordingSink sink;
+    ScanOptions options;
+    options.rootPaths = {tempDir.Path()};
+    ScanInto(options, sink);
+    EXPECT_EQ(sink.Total(), 20u);
+    EXPECT_EQ(sink.Threads(), std::set<std::thread::id>{std::this_thread::get_id()});
+}
+
+TEST(WalkScanner, ManySubfoldersAreStillWalkedOnSeveralThreads) {
+    if (std::thread::hardware_concurrency() < 2) {
+        GTEST_SKIP() << "one CPU";
+    }
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    for (int d = 0; d < 200; ++d) {
+        const std::string dir = tempDir.Path() + "/d" + std::to_string(d);
+        fs::create_directories(dir);
+        for (int f = 0; f < 20; ++f) {
+            WriteText(dir + "/f" + std::to_string(f));
+        }
+    }
+    RecordingSink sink;
+    ScanOptions options;
+    options.rootPaths = {tempDir.Path()};
+    ScanInto(options, sink);
+    EXPECT_EQ(sink.Total(), 200u * 21u);
+    EXPECT_GT(sink.Threads().size(), 1u);
 }

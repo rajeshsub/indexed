@@ -80,3 +80,44 @@ TEST(InotifyWatchBudget, ReleasingMoreThanHeldStopsAtZero) {
     EXPECT_EQ(budget.InUse(), 0u);
     EXPECT_TRUE(budget.TryAcquire());
 }
+
+// T13: watches asked back are handed out at most once, split between takers.
+TEST(InotifyWatchBudget, WatchesAskedBackAreTakenAtMostOnce) {
+    InotifyWatchBudget budget(100);
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_TRUE(budget.TryAcquire());
+    }
+    budget.JoinSession();
+    budget.JoinSession();
+    EXPECT_EQ(budget.TakeGiveBack(5), 0u);
+    budget.RequestGiveBack(12, 5);  // the other watcher holds 25, root included
+    EXPECT_EQ(budget.TakeGiveBack(5), 5u);
+    EXPECT_EQ(budget.TakeGiveBack(10), 7u);
+    EXPECT_EQ(budget.TakeGiveBack(10), 0u);
+    budget.RequestGiveBack(3, 5);
+    budget.RequestGiveBack(2, 5);
+    EXPECT_EQ(budget.TakeGiveBack(0), 0u);
+    EXPECT_EQ(budget.TakeGiveBack(100), 5u);
+}
+
+// Review: never ask for more than the other watchers hold beyond their roots,
+// and forget what is still owed once no watcher is left.
+TEST(InotifyWatchBudget, GiveBackIsBoundedAndForgottenWhenMonitoringStops) {
+    InotifyWatchBudget budget(100);
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(budget.TryAcquire());
+    }
+    budget.JoinSession();
+    budget.RequestGiveBack(50, 10);  // the only watcher: nobody else can pay
+    EXPECT_EQ(budget.TakeGiveBack(100), 0u);
+
+    budget.JoinSession();
+    budget.RequestGiveBack(50, 4);  // the other holds 6, one of them its root
+    EXPECT_EQ(budget.TakeGiveBack(100), 5u);
+
+    budget.RequestGiveBack(3, 4);
+    budget.LeaveSession();
+    budget.LeaveSession();
+    budget.JoinSession();
+    EXPECT_EQ(budget.TakeGiveBack(100), 0u);
+}

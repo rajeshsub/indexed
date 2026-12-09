@@ -1,5 +1,9 @@
 #include "settings/PathUtils.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include "platform/WalkBoundary.h"
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -92,6 +96,25 @@ std::string StripTrailingSlash(std::string path) {
     return path;
 }
 
+// True unless a walk from `ancestor` would stop on the way down to `path`
+// (a mount point, a read-only subvolume: docs/adr/0017). A directory that
+// can't be statted (not there yet) is no boundary, so paths that don't exist
+// collapse on their names alone.
+bool WalkReaches(const std::string& ancestor, const std::string& path) {
+    for (std::filesystem::path dir(path); dir.string().size() > ancestor.size();
+         dir = dir.parent_path()) {
+        struct statx stx{};
+        const bool isDirectory =
+            statx(AT_FDCWD, dir.c_str(), AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+                  STATX_TYPE, &stx) == 0 &&
+            S_ISDIR(stx.stx_mode);
+        if (isDirectory && !WalkEntersPath(dir.string())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 std::string CanonicalizeBestEffort(const std::string& path) {
@@ -104,17 +127,23 @@ std::string CanonicalizeBestEffort(const std::string& path) {
     return StripTrailingSlash(path);
 }
 
-std::vector<std::string> CollapseRedundantRoots(const std::vector<std::string>& roots) {
+std::vector<std::string> NormalizeRoots(const std::vector<std::string>& roots) {
     std::vector<std::string> canonical(roots.size());
     std::transform(roots.begin(), roots.end(), canonical.begin(), CanonicalizeBestEffort);
     std::sort(canonical.begin(), canonical.end());
     canonical.erase(std::unique(canonical.begin(), canonical.end()), canonical.end());
+    return canonical;
+}
+
+std::vector<std::string> CollapseRedundantRoots(const std::vector<std::string>& roots) {
+    const std::vector<std::string> canonical = NormalizeRoots(roots);
 
     std::vector<std::string> minimal;
     for (const std::string& candidate : canonical) {
-        const bool absorbed = std::any_of(
-            minimal.begin(), minimal.end(),
-            [&](const std::string& kept) { return IsPathUnderOrEqual(candidate, kept); });
+        const bool absorbed =
+            std::any_of(minimal.begin(), minimal.end(), [&](const std::string& kept) {
+                return IsPathUnderOrEqual(candidate, kept) && WalkReaches(kept, candidate);
+            });
         if (!absorbed) {
             minimal.push_back(candidate);
         }

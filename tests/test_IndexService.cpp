@@ -353,6 +353,33 @@ TEST(IndexService, SettingsChangeAppliesTheRootDiff) {
     std::remove(idx.c_str());
 }
 
+// Review of docs/adr/0017: nested roots can now both be selected (a separate
+// /home inside /). Removing one of them must not wipe what the other still
+// covers, so it rebuilds on the roots that remain.
+TEST(IndexService, RemovingOneOfTwoNestedRootsRebuildsTheOther) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    const std::string idx = TempIndexPath("settings_nested");
+    IndexService service(scanner, store, nullptr, idx, AlwaysSucceeds, recorder.Callbacks(),
+                         FakeClock);
+    service.RequestIndexing(true, Roots({"/s", "/s/m"}), 3600, false);
+    service.Flush();
+
+    service.RequestSettingsChange({"/s", "/s/m"}, Roots({"/s/m"}), 3600, false);
+    service.Flush();
+    EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/s/m"}));
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/m/a.txt", "/s/m/b.txt"}));
+
+    service.RequestSettingsChange({"/s/m"}, Roots({"/s", "/s/m"}), 3600, false);
+    service.Flush();
+    service.RequestSettingsChange({"/s", "/s/m"}, Roots({"/s"}), 3600, false);
+    service.Flush();
+    EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/s"}));
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/a.txt", "/s/b.txt"}));
+    std::remove(idx.c_str());
+}
+
 // 6
 TEST(IndexService, ReloadRequestsCoalesce) {
     HeldScanner scanner;

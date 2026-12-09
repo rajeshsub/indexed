@@ -140,31 +140,35 @@ std::string_view IndexPool::PathAt(size_t index) const {
 
 void IndexPool::IndexLivePath(size_t index) {
     const std::string_view path = PathAt(index);
-    if (const auto existing = FindByPath(path)) {
+    const uint64_t hash = pathHash_(path);
+    if (const auto existing = FindByHashedPath(path, hash)) {
         // The same path is live already: the newer entry replaces it, so a
         // path never has two live rows. This also cleans duplicates out of
         // an index written before this rule existed, as it loads.
-        UnindexLivePath(*existing);
+        UnindexHashedPath(*existing, hash);
         meta_[*existing].deleted = 1;
     }
     const auto [slot, inserted] =
-        liveIndexByPathHash_.try_emplace(pathHash_(path), static_cast<uint32_t>(index));
+        liveIndexByPathHash_.try_emplace(hash, static_cast<uint32_t>(index));
     if (!inserted) {
         collidedEntries_.push_back(static_cast<uint32_t>(index));
     }
 }
 
 void IndexPool::UnindexLivePath(size_t index) {
-    const auto slot = liveIndexByPathHash_.find(pathHash_(PathAt(index)));
+    UnindexHashedPath(index, pathHash_(PathAt(index)));
+}
+
+void IndexPool::UnindexHashedPath(size_t index, uint64_t hash) {
+    const auto slot = liveIndexByPathHash_.find(hash);
     if (slot != liveIndexByPathHash_.end() && slot->second == index) {
-        const uint64_t hash = slot->first;
         liveIndexByPathHash_.erase(slot);
         // A collided entry with the same hash can now take the freed slot.
         const auto heir =
             std::find_if(collidedEntries_.begin(), collidedEntries_.end(),
                          [&](uint32_t other) { return pathHash_(PathAt(other)) == hash; });
         if (heir != collidedEntries_.end()) {
-            liveIndexByPathHash_.emplace(pathHash_(PathAt(*heir)), *heir);
+            liveIndexByPathHash_.emplace(hash, *heir);
             collidedEntries_.erase(heir);
         }
         return;
@@ -173,7 +177,11 @@ void IndexPool::UnindexLivePath(size_t index) {
 }
 
 std::optional<size_t> IndexPool::FindByPath(std::string_view path) const {
-    const auto slot = liveIndexByPathHash_.find(pathHash_(path));
+    return FindByHashedPath(path, pathHash_(path));
+}
+
+std::optional<size_t> IndexPool::FindByHashedPath(std::string_view path, uint64_t hash) const {
+    const auto slot = liveIndexByPathHash_.find(hash);
     if (slot != liveIndexByPathHash_.end() && PathAt(slot->second) == path) {
         return slot->second;
     }

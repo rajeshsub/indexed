@@ -30,6 +30,14 @@ public:
     virtual std::string ResolveDirPath(int mountFd, const struct file_handle* handle) const = 0;
 };
 
+// True when `path` names the directory open as `dirFd`, on the mount `mountFd`
+// is open on: same device and inode, same mount (docs/adr/0017). A
+// filesystem-wide mark also reports other subvolumes and other mounts of the
+// same filesystem (/home when the root is /, a bind mount); the path read
+// back for those can name another directory, or one only reachable through
+// another mount, whose own monitor reports it.
+bool PathNamesDirectoryOnMount(const std::string& path, int dirFd, int mountFd);
+
 // Real resolver: open_by_handle_at(mountFd, handle, O_RDONLY) to get an fd
 // for the directory the handle refers to, then readlink("/proc/self/fd/<fd>")
 // to recover its path. Needs CAP_DAC_READ_SEARCH (assumed available

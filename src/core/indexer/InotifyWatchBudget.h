@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <string_view>
 
 namespace indexed {
@@ -30,12 +31,29 @@ public:
     // kernel refused, so watches given back stay free for other programs.
     void CapAt(size_t limit);
 
+    // Each watcher joins while it monitors. When the last one leaves, any
+    // watches still asked back (below) are forgotten.
+    void JoinSession();
+    void LeaveSession();
+
+    // The kernel's own limit ran out in a watcher holding too few watches to
+    // give back its share of the reserve: asks the other watchers for up to
+    // `count` more (docs/adr/0015), but never more than they hold beyond
+    // their roots. `heldByCaller` is what the asking watcher still holds.
+    void RequestGiveBack(size_t count, size_t heldByCaller);
+    // Takes up to `max` of the watches still asked for; the caller removes
+    // that many of its own.
+    size_t TakeGiveBack(size_t max);
+
     size_t Limit() const;
     size_t InUse() const;
 
 private:
     std::atomic<size_t> limit_;
     std::atomic<size_t> inUse_{0};
+    std::mutex giveBackMutex_;
+    size_t sessions_ = 0;  // guarded by giveBackMutex_
+    size_t owed_ = 0;      // guarded by giveBackMutex_
 };
 
 }  // namespace indexed
