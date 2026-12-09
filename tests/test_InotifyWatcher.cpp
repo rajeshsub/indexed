@@ -89,6 +89,14 @@ public:
         return events_;
     }
 
+    // Whether an event of `type` for `path` arrived, without copying them all.
+    bool Has(FileChangeType type, const std::string& path) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::any_of(events_.begin(), events_.end(), [&](const FileChangeEvent& event) {
+            return event.type == type && event.path == path;
+        });
+    }
+
 private:
     mutable std::mutex mutex_;
     std::vector<FileChangeEvent> events_;
@@ -193,9 +201,8 @@ void WaitUntilWatcherReady(const std::string& dir, EventCollector& collector) {
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         std::string sentinel = dir + "/.ready_sentinel_" + std::to_string(attempt);
         WriteFile(sentinel, "x");
-        bool seen =
-            WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, sentinel); },
-                    std::chrono::milliseconds(50));
+        bool seen = WaitFor([&] { return collector.Has(FileChangeType::Added, sentinel); },
+                            std::chrono::milliseconds(50));
         std::error_code errorCode;
         fs::remove(sentinel, errorCode);
         if (seen) {
