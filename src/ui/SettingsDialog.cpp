@@ -152,11 +152,10 @@ SettingsDialogResult SettingsDialog::Result() const {
 }
 
 void SettingsDialog::accept() {
-    // Collapse redundant nested roots (e.g. the user added "/" while "/home"
-    // was still listed) before handing back -- the same invariant Settings
-    // enforces (indexed-plan.md §12.1, §18). MainWindow's DiffRoots then
-    // compares two already-collapsed lists.
-    result_.selectedRoots = CollapseRedundantRoots(ListWidgetItems(pathList_));
+    // Normalized as Settings stores them. Nested entries are kept: whether
+    // one is redundant depends on what is mounted when indexing runs, and is
+    // worked out there, off the UI thread (docs/adr/0017).
+    result_.selectedRoots = NormalizeRoots(ListWidgetItems(pathList_));
     result_.excludedPaths = ListWidgetItems(excludedList_);
 
     if (manualOnlyCheck_->isChecked()) {

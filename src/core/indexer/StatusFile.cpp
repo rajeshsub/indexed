@@ -1,11 +1,22 @@
 #include "indexer/StatusFile.h"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cstddef>
+#include <iterator>
 #include <sstream>
+#include <string_view>
 
 namespace indexed {
 
 namespace {
+
+// Every key this version writes, in order of appearance.
+constexpr std::string_view kKnownKeys[] = {
+    "State",    "Message",      "FilesIndexed", "IndexAgeSeconds",      "LocationsCount",
+    "Location", "SkippedCount", "Skipped",      "LiveCoverageComplete", "WatchedDirectories",
+};
 
 // Escaping mirrors IniFile's convention (indexed-plan.md §7.5): `\\`->`\\\\`,
 // `\n`->`\\n`, so Message can carry an embedded literal newline without
@@ -223,8 +234,27 @@ std::optional<IndexerStatus> ParseStatus(std::string_view text) {
         return std::nullopt;
     }
     auto watched = ParseUint64(*watchedField);
-    if (!watched || idx != lines.size()) {
+    if (!watched) {
         return std::nullopt;
+    }
+    // Keys a later helper adds after these are ignored, so this reader keeps
+    // working with it. Each must still be a well-formed "Key=value" line, its
+    // key made of letters, digits, '_' and '-', and not one of the keys above
+    // (a second copy of a known key is a malformed status, not a new key).
+    const auto isKeyChar = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    };
+    for (; idx < lines.size(); ++idx) {
+        const std::string_view line = lines[idx];
+        const size_t equals = line.find('=');
+        if (equals == std::string_view::npos || equals == 0) {
+            return std::nullopt;
+        }
+        const std::string_view key = line.substr(0, equals);
+        if (!std::all_of(key.begin(), key.end(), isKeyChar) ||
+            std::find(std::begin(kKnownKeys), std::end(kKnownKeys), key) != std::end(kKnownKeys)) {
+            return std::nullopt;
+        }
     }
     status.liveCoverageComplete = *completeField == "1";
     status.watchedDirectories = *watched;

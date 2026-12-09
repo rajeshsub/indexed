@@ -5,8 +5,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "platform/WalkBoundary.h"
 #include "settings/PathUtils.h"
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -38,20 +41,15 @@ constexpr size_t kEventBufferSize = 65536;
 // is given back so other programs (the desktop, file managers) can watch
 // again (docs/adr/0015).
 constexpr size_t kReserveDivisor = 10;
+// While coverage is partial, the watched count is reported again at most this
+// often when it changes (each report rewrites the helper's status file).
+constexpr auto kCountReportInterval = std::chrono::seconds(1);
 
 std::string JoinPath(const std::string& dir, std::string_view name) {
     if (dir.size() == 1 && dir.front() == '/') {
         return "/" + std::string(name);
     }
     return dir + "/" + std::string(name);
-}
-
-// True for a directory WalkScanner would descend into from a root on
-// `rootDev`: a real directory (lstat, so never a symlink) on the same
-// filesystem. Mounts and btrfs subvolumes have their own st_dev.
-bool IsSameFilesystemDirectory(const std::string& path, dev_t rootDev) {
-    struct stat st{};
-    return lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_dev == rootDev;
 }
 
 // Every watch this session holds, by wd. A watch is attached while the
@@ -216,11 +214,9 @@ enum class AddResult { Watched, Refused, Failed };
 // budget.
 class WatchSession {
 public:
-    WatchSession(int fd, dev_t rootDev, const std::vector<std::string>& excludedPaths,
-                 InotifyWatchBudget& budget, std::atomic<bool>& limitExceeded,
-                 const std::atomic<bool>& stopToken)
+    WatchSession(int fd, const std::vector<std::string>& excludedPaths, InotifyWatchBudget& budget,
+                 std::atomic<bool>& limitExceeded, const std::atomic<bool>& stopToken)
         : fd_(fd),
-          rootDev_(rootDev),
           excludedPaths_(excludedPaths),
           budget_(budget),
           limitExceeded_(limitExceeded),
@@ -233,24 +229,37 @@ public:
 
     // Watches the root and its tree. False if the root itself could not be
     // watched, so nothing in it is.
-    bool WatchRoot(const std::string& root) {
+    bool WatchRoot(const std::string& root, dev_t rootDev) {
         // IN_MOVE_SELF on the root only: a root renamed away is gone from
         // its path (moved subfolders are reported by their parents).
         if (AddWatch(root, IN_MOVE_SELF) != AddResult::Watched) {
             return false;
         }
         rootWd_ = watches_.AttachedWd(root);
-        WatchTree(root);
+        WatchTree(root, rootDev);
         return true;
+    }
+
+    // The device of `path`, an entry at `depth` of a walk, when the walk
+    // enters it (docs/adr/0017); nullopt for anything excluded, a mount
+    // point, a snapshot, or an entry whose parent the walk never entered.
+    std::optional<dev_t> EnteredDevice(const std::string& path, const WalkDeviceStack& devices,
+                                       int depth) const {
+        const std::optional<dev_t> parentDev = devices.ParentOf(depth);
+        if (!parentDev || IsExcluded(path)) {
+            return std::nullopt;
+        }
+        return DeviceIfWalkEnters(path, *parentDev);
     }
 
     // Watches `dir` and every in-scope directory beneath it. Stops at the
     // first refusal from the budget or the kernel: past that point nothing
     // more can be watched, so walking on would only cost time.
-    void WatchTree(const std::string& dir) {
+    void WatchTree(const std::string& dir, dev_t dirDev) {
         if (AddWatch(dir) != AddResult::Watched) {
             return;
         }
+        WalkDeviceStack devices(dirDev);
         std::error_code walkEc;
         fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied,
                                             walkEc);
@@ -259,14 +268,20 @@ public:
                 return;  // monitoring is being stopped; don't finish a whole-tree walk
             }
             std::error_code ec;
+            // Only a directory Entered below is gone into: `devices` has no
+            // parent for anything else.
             if (it->is_symlink(ec) || ec || !it->is_directory(ec) || ec) {
+                it.disable_recursion_pending();
                 continue;  // symlinks are never followed, never watched
             }
             const std::string path = it->path().string();
-            if (IsExcluded(path) || !IsSameFilesystemDirectory(path, rootDev_)) {
+            // A mount point or a snapshot is not entered (docs/adr/0017).
+            const std::optional<dev_t> dev = EnteredDevice(path, devices, it.depth());
+            if (!dev) {
                 it.disable_recursion_pending();
                 continue;
             }
+            devices.Entered(it.depth(), *dev);
             if (AddWatch(path) == AddResult::Refused) {
                 return;
             }
@@ -277,30 +292,32 @@ public:
     // contents are not reported; the event covers its subtree and Indexer
     // walks it.
     void WatchMovedInTree(const std::string& dir) {
-        if (IsSameFilesystemDirectory(dir, rootDev_)) {
-            WatchTree(dir);
+        if (const std::optional<dev_t> dirDev = DeviceIfWalkEntersPath(dir)) {
+            WatchTree(dir, *dirDev);
         }
     }
 
     // Handles a directory created inside the watched tree live (IN_CREATE
-    // with IN_ISDIR), already reported by the caller: watch its subtree,
-    // then emit an Added for everything already inside it.
+    // with IN_ISDIR), already reported by the caller: in one walk, watch its
+    // subtree and emit an Added for everything already inside it.
     //
     // The emit is not redundant with the IN_CREATE that triggered this.
     // Between the directory being created and inotify_add_watch registering
     // a watch on it, the kernel generates no events for anything happening
     // inside it -- so a `mkdir d && touch d/f` pair would otherwise lose `f`
-    // entirely. Walking the current contents here closes that window.
-    // Re-emitting an entry that a later event also reports is harmless: the
-    // consumer (Indexer::ApplyChangeEvent) re-stats and ApplyAdds, which
-    // replaces the entry. Entries are emitted even once the budget is spent:
-    // the index stays right, only later changes inside unwatched folders are
-    // missed.
+    // entirely. Each directory is watched before it is listed, so anything
+    // made in it after the listing is reported by the watch. Re-emitting an
+    // entry that a later event also reports is harmless: the consumer
+    // (Indexer::ApplyChangeEvent) re-stats and ApplyAdds, which replaces the
+    // entry. Entries are emitted even once the budget is spent: the index
+    // stays right, only later changes inside unwatched folders are missed.
     void WatchAndEmitNewSubtree(const std::string& dir, const ChangeCallback& onChange) {
-        if (!IsSameFilesystemDirectory(dir, rootDev_)) {
-            return;  // another filesystem: listed (by the caller), never entered
+        const std::optional<dev_t> dirDev = DeviceIfWalkEntersPath(dir);
+        if (!dirDev) {
+            return;  // a mount point or a snapshot: listed (by the caller), never entered
         }
-        WatchTree(dir);
+        bool watching = AddWatch(dir) != AddResult::Refused;
+        WalkDeviceStack devices(*dirDev);
 
         std::error_code walkEc;
         fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied,
@@ -311,6 +328,7 @@ public:
             }
             std::error_code ec;
             if (it->is_symlink(ec) || ec) {
+                it.disable_recursion_pending();
                 continue;  // never followed (mirrors WalkScanner / WatchTree)
             }
             const std::string path = it->path().string();
@@ -319,8 +337,18 @@ public:
                 continue;
             }
             onChange(FileChangeEvent{FileChangeType::Added, path, std::string()});
-            if (it->is_directory(ec) && !IsSameFilesystemDirectory(path, rootDev_)) {
+            if (!it->is_directory(ec) || ec) {
                 it.disable_recursion_pending();
+                continue;
+            }
+            const std::optional<dev_t> dev = EnteredDevice(path, devices, it.depth());
+            if (!dev) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            devices.Entered(it.depth(), *dev);
+            if (watching && AddWatch(path) == AddResult::Refused) {
+                watching = false;  // past the first refusal nothing more can be watched
             }
         }
     }
@@ -353,6 +381,18 @@ public:
     int RootWd() const { return rootWd_; }
 
     size_t WatchCount() const { return watches_.Size(); }
+
+    // Gives back watches another watcher asked for when the kernel's limit
+    // ran out (OnKernelLimitReached), newest first and never the root.
+    // Coverage is then partial.
+    void PayGiveBack() {
+        const size_t taken = budget_.TakeGiveBack(watches_.Size() > 0 ? watches_.Size() - 1 : 0);
+        if (taken > 0) {
+            limitExceeded_.store(true, std::memory_order_relaxed);
+            RemoveWatches(watches_.NewestExcept(taken, rootWd_));
+            budget_.CapAt(budget_.InUse());
+        }
+    }
 
     // Returns every slot still held. Call once, before closing the fd.
     void ReleaseAll() { budget_.Release(watches_.Size()); }
@@ -387,14 +427,20 @@ private:
     // (desktops then ask the user to raise the limit), so give back a tenth
     // of the budget, newest watches first and never the root, and cap the
     // budget where it now stands so it doesn't take them again.
+    // What this watcher can't give back, the others give back for it
+    // (PayGiveBack): the reserve is the process's, not one root's.
     void OnKernelLimitReached() {
         limitExceeded_.store(true, std::memory_order_relaxed);
-        RemoveWatches(watches_.NewestExcept(budget_.Limit() / kReserveDivisor, rootWd_));
+        const size_t reserve = budget_.Limit() / kReserveDivisor;
+        const std::vector<int> wds = watches_.NewestExcept(reserve, rootWd_);
+        RemoveWatches(wds);
+        budget_.RequestGiveBack(reserve - std::min(reserve, wds.size()), watches_.Size());
+        // Lowered as watches are actually given back (here and in
+        // PayGiveBack), so it never drops below what is held.
         budget_.CapAt(budget_.InUse());
     }
 
     const int fd_;
-    const dev_t rootDev_;
     const std::vector<std::string>& excludedPaths_;
     InotifyWatchBudget& budget_;
     std::atomic<bool>& limitExceeded_;
@@ -444,17 +490,19 @@ void InotifyWatcher::StartMonitoring(const MonitorRequest& request,
         return;
     }
 
-    WatchSession session(fd, rootStat.st_dev, request.excludedPaths, *budget_, watchLimitExceeded_,
-                         stopToken);
+    WatchSession session(fd, request.excludedPaths, *budget_, watchLimitExceeded_, stopToken);
+    budget_->JoinSession();
     // An excluded root has nothing in scope to watch, which is complete.
-    const bool rootWatched = session.IsExcluded(root) || session.WatchRoot(root);
+    const bool rootWatched = session.IsExcluded(root) || session.WatchRoot(root, rootStat.st_dev);
     initialWatchCount_.store(session.WatchCount());
     bool eventsLost = false;
     const auto isComplete = [&] {
         return rootWatched && !eventsLost && !watchLimitExceeded_.load(std::memory_order_relaxed);
     };
     bool reportedComplete = isComplete();
-    reportCoverage(MonitorCoverage{reportedComplete, session.WatchCount()});
+    size_t reportedCount = session.WatchCount();
+    reportCoverage(MonitorCoverage{reportedComplete, reportedCount});
+    auto reportedAt = std::chrono::steady_clock::now();
 
     std::vector<char> buffer(kEventBufferSize);
     std::optional<PendingMove> pendingMove;
@@ -480,11 +528,9 @@ void InotifyWatcher::StartMonitoring(const MonitorRequest& request,
     while (!rootLost && !stopToken.load(std::memory_order_relaxed)) {
         struct pollfd pfd{fd, POLLIN, 0};
         int pollRc = poll(&pfd, 1, kPollTimeoutMs);
-        if (pollRc <= 0) {
-            continue;  // timeout or EINTR/error: loop back and recheck stopToken
-        }
-
-        ssize_t nread = read(fd, buffer.data(), buffer.size());
+        // On a timeout (or EINTR) there is nothing to read, but watches
+        // asked back are still paid and coverage reported below.
+        ssize_t nread = pollRc > 0 ? read(fd, buffer.data(), buffer.size()) : 0;
         while (nread > 0 && !rootLost) {
             ssize_t offset = 0;
             while (offset < nread && !rootLost) {
@@ -584,14 +630,24 @@ void InotifyWatcher::StartMonitoring(const MonitorRequest& request,
         }
         flushPendingMove();
         droppedWatchPaths.clear();
+        session.PayGiveBack();
 
-        if (reportedComplete && (rootLost || !isComplete())) {
+        // Completeness only ever drops. While partial, the count shown in
+        // the status bar follows the tree, at most once a second.
+        const auto now = std::chrono::steady_clock::now();
+        const bool dropped = reportedComplete && (rootLost || !isComplete());
+        const bool countMoved = !reportedComplete && session.WatchCount() != reportedCount &&
+                                now - reportedAt >= kCountReportInterval;
+        if (dropped || countMoved) {
             reportedComplete = false;
-            reportCoverage(MonitorCoverage{false, session.WatchCount()});
+            reportedCount = session.WatchCount();
+            reportedAt = now;
+            reportCoverage(MonitorCoverage{false, reportedCount});
         }
     }
 
     session.ReleaseAll();
+    budget_->LeaveSession();
     close(fd);
 }
 

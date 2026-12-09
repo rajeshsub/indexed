@@ -30,6 +30,10 @@ using ProgressCallback = std::function<void(uint64_t filesFound, const std::stri
 struct ScanOptions {
     std::vector<std::string> rootPaths;
     std::vector<std::string> excludedPaths;
+    // True: the roots are the user's selection and are always walked. False:
+    // a root is walked only where a walk from its parent would enter it
+    // (docs/adr/0017), as for a folder moved in while monitoring.
+    bool rootsAreSelected = true;
 };
 
 // Implemented by WalkScanner (M3). Declared now so storage/ and future

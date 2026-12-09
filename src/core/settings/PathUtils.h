@@ -54,13 +54,20 @@ bool EnsureDirectory(const std::string& path);
 // consistently. A bare "/" is returned unchanged.
 std::string CanonicalizeBestEffort(const std::string& path);
 
-// Reduces `roots` to the minimal set of ancestors: canonicalizes each entry
-// (CanonicalizeBestEffort), drops any entry that is equal to or nested under
-// another kept entry (whole-path-component containment, so "/home/user" does
-// not absorb "/home/userfoo"), and returns the survivors sorted ascending
-// for stable display. Empty in -> empty out. This is the invariant enforced
-// on SelectedRoots so "/" plus "/home" can never both be indexed
-// (indexed-plan.md §12.1, §18).
+// The user's selection as stored: each entry canonicalized
+// (CanonicalizeBestEffort), sorted ascending for stable display, exact
+// duplicates dropped. Nested entries are kept: whether one is redundant
+// depends on what is mounted when the roots are used (docs/adr/0017).
+std::vector<std::string> NormalizeRoots(const std::vector<std::string>& roots);
+
+// The roots to walk and monitor, worked out when they are used: NormalizeRoots,
+// then drops any entry that is equal to or nested under another kept entry
+// (whole-path-component containment, so "/home/user" does not absorb
+// "/home/userfoo") and that the other's walk reaches. One on another mount,
+// like a separate /home under /, is kept and walked on its own, so nothing is
+// indexed twice and nothing is missed (indexed-plan.md §7.1, §18,
+// docs/adr/0017). Paths that don't exist collapse on their names alone.
+// Statxes the paths, so call it off the UI thread.
 std::vector<std::string> CollapseRedundantRoots(const std::vector<std::string>& roots);
 
 // True if `path` is `base` itself or lies beneath it, compared on whole path

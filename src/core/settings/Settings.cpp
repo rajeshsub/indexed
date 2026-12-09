@@ -75,8 +75,7 @@ bool Settings::Load() {
         return false;
     }
 
-    selectedRoots_ =
-        CollapseRedundantRoots(SplitLines(ini.GetString(kKeySelectedRoots).value_or("")));
+    selectedRoots_ = NormalizeRoots(SplitLines(ini.GetString(kKeySelectedRoots).value_or("")));
 
     if (ini.Has(kKeyExcludedPaths)) {
         excludedPaths_ = SplitLines(ini.GetString(kKeyExcludedPaths).value_or(""));
@@ -146,7 +145,7 @@ const std::vector<std::string>& Settings::SelectedRoots() const {
 }
 
 void Settings::SetSelectedRoots(std::vector<std::string> roots) {
-    selectedRoots_ = CollapseRedundantRoots(roots);
+    selectedRoots_ = NormalizeRoots(roots);
 }
 
 const std::vector<std::string>& Settings::ExcludedPaths() const {

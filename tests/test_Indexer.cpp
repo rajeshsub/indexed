@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
+#include "FsFixtures.h"
 #include "indexer/Indexer.h"
 #include "indexer/WalkScanner.h"
 #include "mocks/MockChangeMonitor.h"
@@ -1173,6 +1174,35 @@ TEST(Indexer, DirectoryMovedInIndexesItsContents) {
     const auto deep = Live(store, dir.Path() + "/d/sub/g.txt");
     ASSERT_TRUE(deep.has_value());
     EXPECT_EQ(deep->size, 2u);
+}
+
+// T7 (docs/adr/0017): a read-only subvolume (a snapshot) moved in is added
+// as a folder but not searched into; a writable one has its contents added.
+TEST(Indexer, MovedInSnapshotIsAddedButNotWalked) {
+    indexed::testing::BtrfsScratch scratch;
+    if (scratch.Path().empty()) {
+        GTEST_SKIP() << "the build directory is not on btrfs";
+    }
+    const std::string sub = scratch.Path() + "/sub";
+    const std::string snap = scratch.Path() + "/snap";
+    ASSERT_TRUE(scratch.MakeSubvolume(sub));
+    ASSERT_TRUE(scratch.MakeSubvolume(snap));
+    WriteText(sub + "/f.txt", "1");
+    WriteText(snap + "/f.txt", "1");
+    ASSERT_TRUE(indexed::testing::SetSubvolumeReadOnly(snap, true));
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+
+    for (const std::string& moved : {sub, snap}) {
+        FileChangeEvent event{FileChangeType::Added, moved, ""};
+        event.coversSubtree = true;
+        indexer.ApplyChangeEvent(event);
+    }
+
+    EXPECT_TRUE(Live(store, sub + "/f.txt").has_value());
+    EXPECT_TRUE(Live(store, snap).has_value());
+    EXPECT_FALSE(Live(store, snap + "/f.txt").has_value());
 }
 
 // B14: the walk of a moved-in folder skips excluded folders, as a scan does.

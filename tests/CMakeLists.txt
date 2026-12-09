@@ -15,6 +15,7 @@ add_executable(indexed_tests
     test_GapProbe.cpp
     test_IndexService.cpp
     test_WalkScanner.cpp
+    test_WalkBoundary.cpp
     test_InotifyWatcher.cpp
     test_InotifyWatchBudget.cpp
     test_MonitorScope.cpp

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include "FsFixtures.h"
 #include "settings/Logger.h"
 #include "settings/PathUtils.h"
 #include <filesystem>
@@ -20,6 +21,7 @@ using indexed::IsPathUnderOrEqual;
 using indexed::IsPortableMode;
 using indexed::Logger;
 using indexed::LogLevel;
+using indexed::NormalizeRoots;
 using indexed::ResolveDataDirs;
 using indexed::XdgEnv;
 
@@ -175,6 +177,12 @@ TEST(PathUtils, FormatLocationListJoinsAndStripsTrailingSlash) {
     EXPECT_EQ(FormatLocationList({"/"}), "/");
 }
 
+TEST(PathUtils, NormalizeRootsKeepsNestedEntriesSortedWithoutDuplicates) {
+    EXPECT_EQ(NormalizeRoots({"/no/such/b/", "/no/such", "/no/such/b", "/no/such/a"}),
+              (std::vector<std::string>{"/no/such", "/no/such/a", "/no/such/b"}));
+    EXPECT_TRUE(NormalizeRoots({}).empty());
+}
+
 TEST(PathUtils, CollapseRedundantRootsEmptyAndSingle) {
     EXPECT_TRUE(CollapseRedundantRoots({}).empty());
     EXPECT_EQ(CollapseRedundantRoots({"/home/user"}), (std::vector<std::string>{"/home/user"}));
@@ -186,9 +194,39 @@ TEST(PathUtils, CollapseRedundantRootsDropsExactDuplicates) {
 }
 
 TEST(PathUtils, CollapseRedundantRootsDropsNestedUnderAncestor) {
-    // The reported bug: "/" plus "/home" -> just "/".
-    EXPECT_EQ(CollapseRedundantRoots({"/", "/home"}), (std::vector<std::string>{"/"}));
-    EXPECT_EQ(CollapseRedundantRoots({"/home", "/"}), (std::vector<std::string>{"/"}));
+    // The reported bug: a root plus a folder inside it on the same mount ->
+    // just the root. (Real "/" and "/home" are often two mounts: see
+    // CollapseRedundantRootsKeepsANestedRootOnAnotherMount.)
+    std::string base = TempDirPath("collapse_nested");
+    ASSERT_TRUE(std::filesystem::create_directories(base + "/home"));
+    EXPECT_EQ(CollapseRedundantRoots({base, base + "/home"}), (std::vector<std::string>{base}));
+    EXPECT_EQ(CollapseRedundantRoots({base + "/home", base}), (std::vector<std::string>{base}));
+    std::filesystem::remove_all(base);
+}
+
+// T8 (docs/adr/0017): a walk never crosses a mount, so a selected root that
+// is its own mount (/home inside /) is kept, or it would never be indexed.
+TEST(PathUtils, CollapseRedundantRootsKeepsANestedRootOnAnotherMount) {
+    std::string base = TempDirPath("collapse_mount");
+    ASSERT_TRUE(std::filesystem::create_directories(base + "/m/inner"));
+    const int result = indexed::testing::RunWithPrivateMounts([&] {
+        if (!indexed::testing::MountTmpfs(base + "/m")) {
+            return indexed::testing::kNamespaceUnavailable;
+        }
+        std::filesystem::create_directories(base + "/m/inner");
+        const bool keepsMount = CollapseRedundantRoots({base, base + "/m"}) ==
+                                std::vector<std::string>{base, base + "/m"};
+        // Below the mount, the walk of the mount itself reaches it.
+        const bool dropsUnderMount =
+            CollapseRedundantRoots({base, base + "/m", base + "/m/inner"}) ==
+            std::vector<std::string>{base, base + "/m"};
+        return keepsMount && dropsUnderMount ? 0 : 1;
+    });
+    std::filesystem::remove_all(base);
+    if (result == indexed::testing::kNamespaceUnavailable) {
+        GTEST_SKIP() << "user and mount namespaces unavailable";
+    }
+    EXPECT_EQ(result, 0);
 }
 
 TEST(PathUtils, CollapseRedundantRootsDropsDeeplyNestedEntries) {

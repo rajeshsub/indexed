@@ -33,8 +33,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   typed during a refresh starts at the top.
 - In elevated mode the status bar shows whether live updates are partial,
   instead of "0 files".
+- Selecting both `/` and a separately mounted `/home` indexes both; `/home`
+  used to be dropped and never indexed.
+- Files inside nested btrfs subvolumes are indexed and kept up to date;
+  read-only subvolumes (snapshots) are listed but not searched into.
+- A bind mount inside an indexed folder no longer indexes the same files
+  twice or reports their changes under the wrong path.
+- In elevated mode, changes on another mount of the same btrfs filesystem
+  (such as `/home` when `/` is indexed) are no longer added under the wrong
+  folder.
+- With several indexed folders, giving inotify watches back to other
+  programs now takes them from every folder, not just one.
+- The "N folders watched" count stays current while live updates are
+  partial.
+- A status file from a newer `indexed-helper` no longer breaks the status
+  bar.
+- A folder moved into an indexed location no longer starts a thread per CPU
+  to walk it.
 
 ### Changed
+- Settings keeps the indexed folders as chosen: adding `/` no longer removes
+  `/data` from the list. A folder the outer one already covers is still
+  indexed once.
 - Live updates report a file once its write completes, not once per write;
   a file held open while it grows shows its new size when it is closed.
 - The Automatic Reindex interval also applies while `indexed` stays open;

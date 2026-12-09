@@ -1,7 +1,9 @@
 #include "indexer/IndexService.h"
 
+#include "settings/PathUtils.h"
 #include "settings/RootsDiff.h"
 #include "storage/IndexSerializer.h"
+#include <algorithm>
 #include <future>
 #include <shared_mutex>
 #include <utility>
@@ -11,6 +13,19 @@ namespace indexed {
 namespace {
 
 constexpr auto kScanStatusInterval = std::chrono::milliseconds(100);
+
+// True when a removed root is nested with (inside, or around) a root that
+// stays. Selected roots may nest when they sit on different mounts
+// (docs/adr/0017); removing entries under one would then also remove what the
+// other still covers, so only a rebuild of the remaining roots is right.
+bool RemovalOverlapsAKeptRoot(const std::vector<std::string>& removed,
+                              const std::vector<std::string>& kept) {
+    return std::any_of(removed.begin(), removed.end(), [&](const std::string& gone) {
+        return std::any_of(kept.begin(), kept.end(), [&](const std::string& stays) {
+            return IsPathUnderOrEqual(gone, stays) || IsPathUnderOrEqual(stays, gone);
+        });
+    });
+}
 
 }  // namespace
 
@@ -325,7 +340,8 @@ void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
         }
         const RootsDiff diff = DiffRoots(oldRoots, newOptions.rootPaths);
         bool completed = true;
-        if (diff.bothChanged() || needsFullRebuild_) {
+        if (diff.bothChanged() || needsFullRebuild_ ||
+            RemovalOverlapsAKeptRoot(diff.removed, newOptions.rootPaths)) {
             // A cancelled earlier command may have left the live index out of
             // step with oldRoots, so only a full rebuild is trustworthy then.
             completed = indexer_.StartIndexing(/*force=*/true, newOptions, idxFilePath_, clockNs_(),

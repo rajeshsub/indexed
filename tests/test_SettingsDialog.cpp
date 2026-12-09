@@ -37,7 +37,7 @@ private slots:
     void addButtonAppendsToRightListViaPickFolder();
     void addButtonIgnoresEmptyPick();
     void resultReflectsEditsAfterAccept();
-    void acceptCollapsesRedundantNestedRoots();
+    void acceptKeepsNestedRootsAsChosen();
     void diffRootsNoChanges();
     void diffRootsPureAdditions();
     void diffRootsPureRemovals();
@@ -227,7 +227,7 @@ void TestSettingsDialog::resultReflectsEditsAfterAccept() {
     QCOMPARE(result.reindexIntervalHours, 0);
 }
 
-void TestSettingsDialog::acceptCollapsesRedundantNestedRoots() {
+void TestSettingsDialog::acceptKeepsNestedRootsAsChosen() {
     indexed::SettingsDialogInitialState initial;
     initial.selectedRoots = {"/data"};
 
@@ -235,7 +235,8 @@ void TestSettingsDialog::acceptCollapsesRedundantNestedRoots() {
     auto* pathList = dlg.findChild<QListWidget*>("pathList");
     auto* addPathButton = dlg.findChild<QPushButton*>("addPathButton");
 
-    // User adds "/" while "/data" is still in the list -- "/" absorbs it.
+    // User adds "/" while "/data" is still in the list: both are kept, and
+    // indexing works out whether "/data" is redundant (docs/adr/0017).
     dlg.nextPickedFolder = "/";
     QTest::mouseClick(addPathButton, Qt::LeftButton);
     QCOMPARE(pathList->count(), 2);  // both shown until OK
@@ -243,7 +244,7 @@ void TestSettingsDialog::acceptCollapsesRedundantNestedRoots() {
     dlg.accept();
 
     indexed::SettingsDialogResult result = dlg.Result();
-    QCOMPARE(result.selectedRoots, (std::vector<std::string>{"/"}));
+    QCOMPARE(result.selectedRoots, (std::vector<std::string>{"/", "/data"}));
 }
 
 void TestSettingsDialog::diffRootsNoChanges() {

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "FsFixtures.h"
 #include "indexer/FanotifyMonitor.h"
 #include <atomic>
 #include <chrono>
@@ -294,4 +295,43 @@ TEST(FanotifyMonitor, FolderMovesCoverTheirSubtreeOtherEventsDoNot) {
     EXPECT_FALSE(parse(FAN_MOVED_TO)->coversSubtree);
     EXPECT_FALSE(parse(FAN_CREATE | FAN_ONDIR)->coversSubtree);
     EXPECT_FALSE(parse(FAN_DELETE | FAN_ONDIR)->coversSubtree);
+}
+
+// T11 (docs/adr/0017): a path read back for a reported directory is used only
+// if it names that directory on the root's own mount.
+TEST(FanotifyMonitor, PathCheckAcceptsTheRealPathOnly) {
+    const indexed::testing::ScratchDir scratch("fanpath");
+    const std::string& base = scratch.Path();
+    ASSERT_FALSE(base.empty());
+    std::filesystem::create_directories(base + "/a");
+    std::filesystem::create_directories(base + "/b");
+    const int mountFd = open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int dirFd = open((base + "/a").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(mountFd, 0);
+    ASSERT_GE(dirFd, 0);
+    EXPECT_TRUE(indexed::PathNamesDirectoryOnMount(base + "/a", dirFd, mountFd));
+    EXPECT_FALSE(indexed::PathNamesDirectoryOnMount(base + "/b", dirFd, mountFd));
+    EXPECT_FALSE(indexed::PathNamesDirectoryOnMount(base + "/missing", dirFd, mountFd));
+    close(dirFd);
+    close(mountFd);
+
+    std::filesystem::create_directories(base + "/view");
+    const int result = indexed::testing::RunWithPrivateMounts([&] {
+        if (!indexed::testing::BindMount(base + "/a", base + "/view")) {
+            return indexed::testing::kNamespaceUnavailable;
+        }
+        // Opened in this namespace, whose mounts all have ids of their own.
+        const int nsMountFd = open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        const int nsDirFd = open((base + "/a").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        const bool realPathAccepted =
+            indexed::PathNamesDirectoryOnMount(base + "/a", nsDirFd, nsMountFd);
+        // The same directory, reached through another mount.
+        const bool bindPathRejected =
+            !indexed::PathNamesDirectoryOnMount(base + "/view", nsDirFd, nsMountFd);
+        return realPathAccepted && bindPathRejected ? 0 : 1;
+    });
+    if (result == indexed::testing::kNamespaceUnavailable) {
+        GTEST_SKIP() << "user and mount namespaces unavailable";
+    }
+    EXPECT_EQ(result, 0);
 }

@@ -100,3 +100,31 @@ TEST(StatusFile, StatusWithoutCoverageKeysParsesAsComplete) {
     EXPECT_TRUE(parsed->liveCoverageComplete);
     EXPECT_EQ(parsed->watchedDirectories, 0u);
 }
+
+// T16: a later helper may add keys after these; they are ignored, so an
+// older GUI still reads the status. Known keys stay strict.
+TEST(StatusFile, UnknownTrailingKeysAreIgnoredKnownKeysStayStrict) {
+    const std::string base =
+        "State=WatchingForChanges\nMessage=Watching\nFilesIndexed=0\nIndexAgeSeconds=0\n"
+        "LocationsCount=0\nSkippedCount=0\n";
+
+    const std::optional<IndexerStatus> newer =
+        ParseStatus(base + "LiveCoverageComplete=0\nWatchedDirectories=7\nSomethingNew=abc\n");
+    ASSERT_TRUE(newer.has_value());
+    EXPECT_FALSE(newer->liveCoverageComplete);
+    EXPECT_EQ(newer->watchedDirectories, 7u);
+
+    EXPECT_FALSE(ParseStatus(base + "LiveCoverageComplete=2\nWatchedDirectories=7\n").has_value());
+    EXPECT_FALSE(ParseStatus(base + "LiveCoverageComplete=1\nWatchedDirectories=x\n").has_value());
+    EXPECT_FALSE(ParseStatus(base + "LiveCoverageComplete=1\nWatchedDirectories=7\nno-equals\n")
+                     .has_value());
+    EXPECT_FALSE(
+        ParseStatus(base + "LiveCoverageComplete=1\nWatchedDirectories=7\nTorn=1").has_value());
+    // A known key again is malformed, not new; new keys may use '_' and '-'.
+    EXPECT_FALSE(ParseStatus(base + "LiveCoverageComplete=1\nWatchedDirectories=7\n"
+                                    "WatchedDirectories=abc\n")
+                     .has_value());
+    EXPECT_TRUE(ParseStatus(base + "LiveCoverageComplete=1\nWatchedDirectories=7\n"
+                                   "Some_New-Key=1\n")
+                    .has_value());
+}
