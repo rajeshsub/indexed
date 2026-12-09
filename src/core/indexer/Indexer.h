@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,6 +27,11 @@ struct IndexerStatus {
     std::vector<std::string> skippedPaths;
     std::vector<std::string> locations;
     uint64_t indexAgeSeconds = 0;
+    // Set with WatchingForChanges: whether live monitoring covers every
+    // indexed folder, merged across roots (docs/adr/0015), and how many
+    // folders per-directory backends are watching.
+    bool liveCoverageComplete = true;
+    uint64_t watchedDirectories = 0;
 };
 
 using StatusCallback = std::function<void(const IndexerStatus&)>;
@@ -118,26 +124,57 @@ public:
     // Returns false if the save failed, so the caller can retry.
     bool PersistLiveChanges(const std::string& idxFilePath);
 
-    // Obtains one IChangeMonitor per root via the injected factory and starts
-    // each on its own background thread; blocks (joining those threads)
-    // until every monitor's StartMonitoring returns, i.e. until stopToken is
-    // set and each backend's blocking loop exits. Each monitor's onChange
-    // callback is wired to ApplyChangeEvent.
-    void StartLiveMonitoring(const std::vector<std::string>& roots,
-                             const std::atomic<bool>& stopToken);
+    // Obtains one IChangeMonitor per root of options (collapsed, canonical)
+    // via the injected factory and starts each on its own background thread,
+    // handing it the excluded folders; blocks (joining those threads) until
+    // every monitor's StartMonitoring returns, i.e. until stopToken is set and
+    // each backend's blocking loop exits. Each event is passed through
+    // ScopeEvent (docs/adr/0015), so nothing outside the roots or inside an
+    // excluded folder reaches ApplyChangeEvent. Monitors' coverage reports
+    // are merged and reported as WatchingForChanges statuses.
+    void StartLiveMonitoring(const ScanOptions& options, const std::atomic<bool>& stopToken);
+
+    // Live changes during a rebuild of the same scope (docs/adr/0015): from
+    // BeginBufferingLiveChanges until ReplayBufferedLiveChanges, changes the
+    // monitors report are held instead of applied, so the rebuild's store
+    // swap can't discard them. Replay applies them in order, after the swap,
+    // and returns whether there were any. Past the buffer limit changes are
+    // dropped and coverage is reported incomplete until a later round loses
+    // none. Thread-safe with respect to the monitoring threads.
+    void BeginBufferingLiveChanges();
+    bool ReplayBufferedLiveChanges(bool rebuildCompleted);
+    // Whether every root's monitor has reported complete coverage and no
+    // live change has been lost since (docs/adr/0015).
+    bool LiveCoverageComplete();
+    void SetLiveChangeBufferLimit(size_t limit);
 
     // The "event -> store mutation" logic factored out so it is directly
     // unit-testable with hand-built FileChangeEvents against a mock
     // store/scanner, without needing a real IChangeMonitor or real
-    // filesystem access: Added/Modified re-scan just event.path via the
-    // injected IFileSystemScanner to obtain a full FileEntry, exactly like a
-    // real backend would need to `stat` the changed path.
+    // filesystem access: Added/Modified stat just event.path via the
+    // injected IFileSystemScanner::StatPath to obtain a full FileEntry (a
+    // directory is added as itself; its contents arrive as their own
+    // events). A file rename carries the entry over. An event that covers a
+    // subtree (a folder renamed, moved out or moved in) removes the old
+    // subtree and walks the new one. Applies the event as given: scope
+    // filtering happens in StartLiveMonitoring.
     void ApplyChangeEvent(const FileChangeEvent& event);
 
 private:
     void ReportStatus(IndexerState state, std::string message, uint64_t filesIndexed,
                       std::vector<std::string> locations, uint64_t indexAgeSeconds);
+    void ReportWatchingStatus(const std::vector<std::string>& roots,
+                              const MonitorCoverage& coverage);
+    // Requires coverageMutex_.
+    void ReportMergedCoverageLocked();
+    // A scoped live change: applied now, or held while buffering.
+    void HandleLiveChange(const FileChangeEvent& event);
     void NotifyMutation();
+    // Stats `path` and adds it; false if it no longer exists.
+    bool AddStatted(const std::string& path);
+    // AddStatted, then walks beneath `path` adding everything the live
+    // exclusions allow, as a scan would.
+    bool AddPathAndSubtree(const std::string& path);
     // Saves with the given build timestamp, or the store's current one when
     // none is given.
     bool SaveIndex(const std::string& idxFilePath, std::optional<uint64_t> buildTimestampNs);
@@ -148,6 +185,27 @@ private:
     StatusCallback statusCallback_;
     MutationCallback mutationCallback_;
     IndexFileIo indexFileIo_;
+    // The exclusions of the current StartLiveMonitoring call, for walking
+    // folders moved into the tree. Set before any monitor thread starts.
+    std::vector<std::string> liveExcludedPaths_;
+    // The current StartLiveMonitoring call's stop token, for cutting short
+    // the walk of a moved-in folder; null outside one.
+    std::atomic<const std::atomic<bool>*> liveStop_{nullptr};
+
+    // About 100,000 changes, a few tens of MB at most: enough for the
+    // changes a rebuild of a large tree sees, bounded so a storm can't
+    // exhaust memory.
+    static constexpr size_t kDefaultLiveBufferLimit = 100'000;
+    std::mutex liveMutex_;  // guards the buffer and serializes applying changes
+    bool bufferingLive_ = false;
+    bool lostThisRound_ = false;
+    size_t liveBufferLimit_ = kDefaultLiveBufferLimit;
+    std::vector<FileChangeEvent> liveBuffer_;
+
+    std::mutex coverageMutex_;  // guards the coverage state below
+    std::vector<std::string> liveRoots_;
+    std::vector<MonitorCoverage> coverageByRoot_;
+    bool liveChangesLost_ = false;
 };
 
 }  // namespace indexed

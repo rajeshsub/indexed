@@ -22,7 +22,9 @@ millions of files. It is a feature-for-feature Linux port of
   across a thread pool (no raw on-disk filesystem structure to shortcut through on Linux
   -- see `docs/adr/0002-directory-walk-scanning-strategy.md`)
 - **Live monitoring** -- fanotify whole-mount monitoring via a privileged helper, with an
-  inotify fallback when unprivileged
+  inotify fallback when unprivileged (see "Privileged monitoring" below for its limits).
+  Only completed writes are reported, so a file that stays open while it grows (a log, a
+  download in progress) shows its new size once it is closed
 - **Regex support** -- powered by [RE2](https://github.com/google/re2); toggle with Alt+1
 - **SIMD-accelerated substring search** -- AVX2/SSE4.2 on x86-64 with runtime dispatch;
   scalar on aarch64 in v0.1.0
@@ -107,7 +109,10 @@ tag, not that the tag itself was signed by the maintainer.
 Available from the menu bar (First-Run dialog shows the same fields on first launch):
 
 - **Paths to index** -- add/remove the mounts or directories indexed
-- **Automatic Reindex** -- "Manual only", or an interval in hours/days
+- **Automatic Reindex** -- "Manual only", or an interval in hours/days. The interval
+  applies at startup and also while `indexed` stays open: once the index is that old it is
+  rebuilt in the background, and search keeps working on the current index meanwhile.
+  "Manual only" never rebuilds on its own (Index > Rebuild Index Now does)
 - **Excluded folders** -- pseudo-filesystems, container storage, and Flatpak data are
   excluded by default; add/remove your own
 - **Portable mode** -- place an `indexed.conf` next to the executable to keep all data
@@ -123,7 +128,7 @@ Available from the menu bar (First-Run dialog shows the same fields on first lau
 | `Alt+4` | Toggle Match Path |
 | `Alt+5` | Toggle Ignore Diacritics |
 | `Up` / `Down` (in search box) | Move selection in the result list |
-| `Enter` | Open selected file |
+| `Enter` / double-click | Open selected file |
 | `Ctrl+Enter` | Open containing folder |
 | `Ctrl+C` | Copy file(s) (paste into a file manager copies the file; plain-text path elsewhere) |
 | `Ctrl+X` | Cut file(s) (paste into a file manager moves the file) |
@@ -141,6 +146,31 @@ Full-system live monitoring uses `fanotify`, which requires root; `indexed-helpe
 requests that once per GUI session via `pkexec` (see
 `docs/adr/0008-privileged-helper-and-elevation.md`). Without elevation, indexed still
 works fully, falling back to unprivileged `inotify` watches per indexed root.
+
+`inotify` needs one watch per folder, and `fs.inotify.max_user_watches` is a single
+limit shared by every program you run (desktop, file managers, editors, sync clients).
+So unelevated `indexed` watches only the folders it indexes (Excluded folders, other
+filesystems and symlinks are skipped) and never takes more than half of that limit. If
+your indexed folders need more than that, the folders past the cap get **no live
+updates**: the status bar shows "live updates partial (N folders watched)", changes in
+the unwatched folders appear at the next Automatic Reindex or Index > Rebuild Index
+Now, and **Index > Elevate for Full-System Access** (fanotify, one watch for the whole
+filesystem) lifts the limit. Raising `fs.inotify.max_user_watches` also helps; `indexed`
+reads it at startup (see `docs/adr/0015-live-monitoring-scope-and-refresh.md`).
+
+If other programs have already used up the system limit before `indexed` reaches its
+half, `indexed` gives back a tenth of its share (the most recently watched folders) and
+stays below that, so the desktop doesn't start asking you to raise the limit; those
+folders then count as unwatched. "Live updates partial" also appears when the system
+drops change notifications because they arrived faster than they could be read, when a
+root can't be watched or goes away, and briefly at startup while the folders are being
+watched; in every case Index > Rebuild Index Now catches up at once and starts watching
+afresh. In elevated mode the same notice reflects the helper's monitoring.
+
+Changes made while the index rebuilds (the Automatic Reindex, or Rebuild Index Now with
+the same folders) are kept and applied once the rebuild finishes. A burst of more than
+about 100,000 changes during one rebuild is more than `indexed` holds on to; it then
+shows "live updates partial" until the next rebuild.
 
 The polkit policy (`packaging/polkit/org.indexed.helper.policy`) must be registered on
 the system for the `pkexec` prompt to appear -- `cmake --install` places it under

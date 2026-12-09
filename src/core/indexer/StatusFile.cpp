@@ -103,6 +103,8 @@ std::string SerializeStatus(const IndexerStatus& status) {
     for (const std::string& skipped : status.skippedPaths) {
         out << "Skipped=" << Escape(skipped) << '\n';
     }
+    out << "LiveCoverageComplete=" << (status.liveCoverageComplete ? 1 : 0) << '\n';
+    out << "WatchedDirectories=" << status.watchedDirectories << '\n';
     return out.str();
 }
 
@@ -210,6 +212,22 @@ std::optional<IndexerStatus> ParseStatus(std::string_view text) {
         status.skippedPaths.push_back(Unescape(*skipped));
     }
 
+    // Optional, last: a helper older than these keys wrote none, which
+    // means complete coverage (docs/adr/0015).
+    if (idx == lines.size()) {
+        return status;
+    }
+    auto completeField = takeField(idx++, "LiveCoverageComplete");
+    auto watchedField = takeField(idx++, "WatchedDirectories");
+    if (!completeField || (*completeField != "0" && *completeField != "1") || !watchedField) {
+        return std::nullopt;
+    }
+    auto watched = ParseUint64(*watchedField);
+    if (!watched || idx != lines.size()) {
+        return std::nullopt;
+    }
+    status.liveCoverageComplete = *completeField == "1";
+    status.watchedDirectories = *watched;
     return status;
 }
 

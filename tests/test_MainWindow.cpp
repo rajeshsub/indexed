@@ -15,6 +15,7 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
@@ -22,6 +23,7 @@
 
 #include "GapProbe.h"
 #include "indexer/IFileSystemScanner.h"
+#include "indexer/StatusFile.h"
 #include "search/SearchEngine.h"
 #include "settings/PathUtils.h"
 #include "settings/Settings.h"
@@ -35,9 +37,11 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -86,8 +90,10 @@ FileEntry SyntheticEntry(const std::string& root, int i) {
 class SyntheticScanner : public IFileSystemScanner {
 public:
     bool FastScanAvailable(const std::string&) const override { return false; }
+    std::optional<FileEntry> StatPath(const std::string&) const override { return std::nullopt; }
     void Scan(const ScanOptions& options, ScanCallback onEntry, ProgressCallback onProgress,
               const std::atomic<bool>& cancelToken) override {
+        ++scans;
         for (const std::string& root : options.rootPaths) {
             const int count = root == kRoot ? kEntries : 1000;
             for (int i = 0; i < count; ++i) {
@@ -103,8 +109,47 @@ public:
                 onEntry(SyntheticEntry(root, i));
             }
         }
+        ++completedScans;
     }
     std::atomic<bool> hold{false};
+    std::atomic<int> scans{0};
+    std::atomic<int> completedScans{0};
+};
+
+// Reports that it could watch only part of its root (docs/adr/0015), then
+// idles until stopped.
+class PartialCoverageMonitor : public IChangeMonitor {
+public:
+    bool IsAvailable(const std::string&) const override { return true; }
+    void StartMonitoring(const MonitorRequest& request,
+                         const std::atomic<bool>& stopToken) override {
+        MonitorCoverage coverage;
+        coverage.complete = false;
+        coverage.watchedDirectories = 3;
+        request.onCoverage(coverage);
+        while (!stopToken.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+// Set once a ReportsWhenStoppedMonitor has sent its stop-time report.
+std::atomic<bool> g_stopReportSent{false};
+
+// Reports partial coverage only as it is being stopped: a local status that
+// lands after the elevated helper has taken over.
+class ReportsWhenStoppedMonitor : public IChangeMonitor {
+public:
+    bool IsAvailable(const std::string&) const override { return true; }
+    void StartMonitoring(const MonitorRequest& request,
+                         const std::atomic<bool>& stopToken) override {
+        request.onCoverage(MonitorCoverage{true, 3});
+        while (!stopToken.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        request.onCoverage(MonitorCoverage{false, 3});
+        g_stopReportSent.store(true);
+    }
 };
 
 // Pumps the event loop until `done` or the timeout. `probe`, if given, is
@@ -211,11 +256,18 @@ private slots:
     void aSettingsChangeSentToAHelperThatExitsIsNotLost();
     void elevatingDuringTheFirstScanKeepsSearchDisabledUntilAnIndexArrives();
     void trashAndDeleteShowRowsAsPendingThenRemoveThem();
+    void automaticReindexRunsWhileOpenWithSearchEnabled();
+    void automaticReindexIsLeftToTheHelperWhenElevated();
+    void partialLiveCoverageIsShownInTheIndexStatus();
+    void helperLiveCoverageIsShownInsteadOfAZeroCount();
+    void localStatusesAreIgnoredWhileElevated();
+    void newSearchRightAfterALiveRefreshStartsAtTheTop();
     void uiNeverBlocksForMoreThan100Ms();
 
 private:
     std::unique_ptr<MainWindow> MakeWindow(FileOperationRunner runner,
-                                           QStringList helperCommand = {"sleep", "60"});
+                                           QStringList helperCommand = {"sleep", "60"},
+                                           ChangeMonitorFactory monitorFactory = nullptr);
     SearchLineEdit* SearchBox(MainWindow& window) { return window.findChild<SearchLineEdit*>(); }
     ResultModel* Model(MainWindow& window) {
         return qobject_cast<ResultModel*>(window.findChild<ResultView*>()->model());
@@ -321,11 +373,14 @@ void TestMainWindow::cleanup() {
 }
 
 std::unique_ptr<MainWindow> TestMainWindow::MakeWindow(FileOperationRunner runner,
-                                                       QStringList helperCommand) {
-    auto window = std::make_unique<MainWindow>(
-        *settings_, *store_, engine_, scanner_,
+                                                       QStringList helperCommand,
+                                                       ChangeMonitorFactory monitorFactory) {
+    if (!monitorFactory) {
         // No live monitors: the synthetic roots don't exist on disk.
-        [](const std::string&) { return std::unique_ptr<IChangeMonitor>(); }, std::move(runner),
+        monitorFactory = [](const std::string&) { return std::unique_ptr<IChangeMonitor>(); };
+    }
+    auto window = std::make_unique<MainWindow>(
+        *settings_, *store_, engine_, scanner_, std::move(monitorFactory), std::move(runner),
         std::move(helperCommand), idx_, dir_ + "/indexed.log");
     window->show();
     return window;
@@ -542,6 +597,176 @@ void TestMainWindow::trashAndDeleteShowRowsAsPendingThenRemoveThem() {
     QVERIFY(answered->texts[1].contains(failB));
     QTest::qWait(300);
     QVERIFY(VisibleMessageBox() == nullptr);  // one dialog, not one per failure
+}
+
+// G5: the Automatic Reindex fires while the app stays open, as a background
+// rebuild that never disables the search box. The clock is passed in.
+void TestMainWindow::automaticReindexRunsWhileOpenWithSearchEnabled() {
+    settings_->SetReindexIntervalHours(1);
+    QVERIFY(settings_->Save());
+    auto window = MakeWindow(MainWindow::RunFileOperation);
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    const int scansBefore = scanner_.scans.load();
+
+    window->RunReindexCheck(NowNs());  // the index was just loaded: not due yet
+    QTest::qWait(100);
+    QCOMPARE(scanner_.scans.load(), scansBefore);
+
+    const int completedBefore = scanner_.completedScans.load();
+    scanner_.hold = true;
+    window->RunReindexCheck(NowNs() + 2ULL * 3600ULL * 1'000'000'000ULL);
+    QVERIFY(PumpUntil([&]() { return scanner_.scans.load() > scansBefore; }, 5000));
+    bool everDisabled = false;
+    QElapsedTimer held;
+    held.start();
+    PumpUntil([&]() {
+        everDisabled = everDisabled || !SearchBox(*window)->isEnabled();
+        return held.elapsed() > 200;
+    });
+    scanner_.hold = false;
+    QVERIFY(PumpUntil(
+        [&]() {
+            everDisabled = everDisabled || !SearchBox(*window)->isEnabled();
+            return scanner_.completedScans.load() > completedBefore;
+        },
+        30000));
+    QElapsedTimer settle;
+    settle.start();
+    PumpUntil([&]() {
+        everDisabled = everDisabled || !SearchBox(*window)->isEnabled();
+        return settle.elapsed() > 300;
+    });
+    QVERIFY(!everDisabled);
+}
+
+// G6
+void TestMainWindow::automaticReindexIsLeftToTheHelperWhenElevated() {
+    settings_->SetReindexIntervalHours(1);
+    QVERIFY(settings_->Save());
+    auto window = MakeWindow(MainWindow::RunFileOperation);
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    window->findChild<QAction*>("elevateAction")->trigger();
+    QVERIFY(PumpUntil([&]() { return !window->findChild<QAction*>("elevateAction")->isEnabled(); },
+                      5000));
+    const int scansBefore = scanner_.scans.load();
+
+    window->RunReindexCheck(NowNs() + 2ULL * 3600ULL * 1'000'000'000ULL);
+    QTest::qWait(300);
+    QCOMPARE(scanner_.scans.load(), scansBefore);
+}
+
+// G7
+void TestMainWindow::partialLiveCoverageIsShownInTheIndexStatus() {
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"},
+                             [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+                                 return std::make_unique<PartialCoverageMonitor>();
+                             });
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    auto* label = window->findChild<QLabel*>("indexStatusLabel");
+    QVERIFY(label != nullptr);
+    QVERIFY(PumpUntil([&]() { return label->text().contains("live updates partial"); }, 5000));
+    QVERIFY(label->toolTip().contains("Elevate"));
+}
+
+// P1b (review P1): while elevated, the helper's live coverage shows in the
+// index status, and its WatchingForChanges status (which carries no file
+// count) no longer turns the summary into "0 files".
+void TestMainWindow::helperLiveCoverageIsShownInsteadOfAZeroCount() {
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"});
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    window->findChild<QAction*>("elevateAction")->trigger();
+    QVERIFY(PumpUntil([&]() { return !window->findChild<QAction*>("elevateAction")->isEnabled(); },
+                      5000));
+    auto* label = window->findChild<QLabel*>("indexStatusLabel");
+    QVERIFY(label != nullptr);
+
+    IndexerStatus status;
+    status.state = IndexerState::WatchingForChanges;
+    status.message = "Watching for changes";
+    status.locations = {kRoot};
+    status.liveCoverageComplete = false;
+    status.watchedDirectories = 42;
+    {
+        std::ofstream out(dir_ + "/indexed.status", std::ios::binary | std::ios::trunc);
+        out << SerializeStatus(status);
+    }
+
+    QVERIFY(PumpUntil([&]() { return label->text().contains("live updates partial"); }, 5000));
+    QVERIFY(!label->text().startsWith("0 files"));
+
+    // An Idle status afterwards (e.g. a reindex finished) keeps the notice.
+    IndexerStatus idle;
+    idle.state = IndexerState::Idle;
+    idle.message = "Idle";
+    idle.filesIndexed = 7;
+    idle.locations = {kRoot};
+    {
+        std::ofstream out(dir_ + "/indexed.status", std::ios::binary | std::ios::trunc);
+        out << SerializeStatus(idle);
+    }
+    QTest::qWait(500);
+    QVERIFY(label->text().contains("live updates partial"));
+    fs::remove(dir_ + "/indexed.status");
+}
+
+// R11 (review P10): once the helper runs, a late status from local
+// monitoring can't overwrite what the helper reports.
+void TestMainWindow::localStatusesAreIgnoredWhileElevated() {
+    g_stopReportSent.store(false);
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"},
+                             [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+                                 return std::make_unique<ReportsWhenStoppedMonitor>();
+                             });
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    auto* label = window->findChild<QLabel*>("indexStatusLabel");
+    QTest::qWait(200);
+    QVERIFY(!label->text().contains("live updates partial"));
+
+    window->findChild<QAction*>("elevateAction")->trigger();
+    QVERIFY(PumpUntil([&]() { return !window->findChild<QAction*>("elevateAction")->isEnabled(); },
+                      5000));
+    // Local monitoring stops and sends its last status, which is queued to
+    // the window.
+    QVERIFY(PumpUntil([&]() { return g_stopReportSent.load(); }, 5000));
+    QTest::qWait(100);
+    QVERIFY(!label->text().contains("live updates partial"));
+}
+
+// R12 (review P4): a new search typed while a live refresh of the previous
+// one is in flight is a new search: it starts at the top, not at the
+// previous query's scroll position.
+void TestMainWindow::newSearchRightAfterALiveRefreshStartsAtTheTop() {
+    auto window = MakeWindow(MainWindow::RunFileOperation);
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    QVERIFY(SearchFor(*window, "item0000"));  // 1,000 rows
+    ResultView* view = View(*window);
+    view->scrollTo(Model(*window)->index(Model(*window)->rowCount() - 1, 0));
+    QVERIFY(view->verticalScrollBar()->value() > 0);
+
+    auto* refreshTimer = window->findChild<QTimer*>("liveRefreshTimer");
+    QVERIFY(refreshTimer != nullptr);
+    // The new search goes out in the same turn as the refresh, so the
+    // refresh's results can't arrive in between.
+    const QString next = "item00001";  // 100 rows: still taller than the view
+    connect(refreshTimer, &QTimer::timeout, window.get(), [&]() {
+        SearchBox(*window)->setText(next);
+        emit SearchBox(*window)->SearchRequested(next);
+    });
+    refreshTimer->start(0);
+    const std::string needle = next.toStdString();
+    QVERIFY(PumpUntil([&]() {
+        return Model(*window)->rowCount() > 0 &&
+               Model(*window)->EntryAt(0).name.find(needle) != std::string::npos;
+    }));
+    QTest::qWait(200);
+
+    QCOMPARE(view->verticalScrollBar()->value(), 0);
 }
 
 // Test 20: the audit test.

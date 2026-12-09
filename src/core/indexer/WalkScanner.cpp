@@ -35,20 +35,6 @@ std::string JoinPath(const std::string& dir, std::string_view name) {
     return dir + "/" + std::string(name);
 }
 
-bool IsPathUnderOrEqual(std::string_view path, const std::string& excluded) {
-    if (path == excluded) {
-        return true;
-    }
-    return path.size() > excluded.size() && path.compare(0, excluded.size(), excluded) == 0 &&
-           path[excluded.size()] == '/';
-}
-
-bool IsPathExcluded(std::string_view path, const std::vector<std::string>& excludedNormalized) {
-    return std::any_of(
-        excludedNormalized.begin(), excludedNormalized.end(),
-        [&](const std::string& excluded) { return IsPathUnderOrEqual(path, excluded); });
-}
-
 // One pending directory to walk. `allowedDev` is the st_dev boundary its
 // direct children are compared against: children on a different device are
 // a mount point and are pruned (entry still emitted, not descended into)
@@ -111,12 +97,11 @@ private:
     int inFlight_ = 0;
 };
 
-// Builds a FileEntry from a completed statx and hands it to onEntry. `name`
-// is the final path component; `path` is the full path. Shared by the
-// directory-walk emit path and the single-file-root path so the two never
-// drift on size/mtime units or the hidden/directory attribute rules.
-void EmitFileEntry(const std::string& fullPath, const struct statx& stx,
-                   const ScanCallback& onEntry) {
+// Builds a FileEntry from a completed statx. `fullPath` is the full path; its
+// final component becomes the name. Shared by the directory walk, the
+// single-file-root path and StatPath so the three never drift on size/mtime
+// units or the hidden/directory attribute rules.
+FileEntry MakeFileEntry(const std::string& fullPath, const struct statx& stx) {
     const size_t slash = fullPath.find_last_of('/');
     std::string name = slash == std::string::npos ? fullPath : fullPath.substr(slash + 1);
 
@@ -135,7 +120,12 @@ void EmitFileEntry(const std::string& fullPath, const struct statx& stx,
     fileEntry.lastModified = static_cast<uint64_t>(stx.stx_mtime.tv_sec) * 1'000'000'000ULL +
                              static_cast<uint64_t>(stx.stx_mtime.tv_nsec);
     fileEntry.attributes = attributes;
-    onEntry(fileEntry);
+    return fileEntry;
+}
+
+void EmitFileEntry(const std::string& fullPath, const struct statx& stx,
+                   const ScanCallback& onEntry) {
+    onEntry(MakeFileEntry(fullPath, stx));
 }
 
 void ProcessDirectory(const DirJob& job, const std::vector<std::string>& canonicalRoots,
@@ -241,8 +231,7 @@ void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
         }
         if (!S_ISDIR(stx.stx_mode)) {
             // A regular-file root: emit it directly rather than trying to
-            // openat() it O_DIRECTORY. Callers use this to (re-)stat a
-            // single changed file (Indexer::ApplyChangeEvent's Added path).
+            // openat() it O_DIRECTORY.
             EmitFileEntry(root, stx, onEntry);
             filesFound.fetch_add(1, std::memory_order_relaxed);
             onProgress(filesFound.load(std::memory_order_relaxed), root);
@@ -274,6 +263,18 @@ void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
     for (auto& worker : workers) {
         worker.join();
     }
+}
+
+std::optional<FileEntry> WalkScanner::StatPath(const std::string& path) const {
+    struct statx stx{};
+    if (statx(AT_FDCWD, path.c_str(), AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW,
+              STATX_SIZE | STATX_MTIME | STATX_TYPE | STATX_MODE, &stx) != 0) {
+        return std::nullopt;
+    }
+    if (S_ISLNK(stx.stx_mode)) {
+        return std::nullopt;
+    }
+    return MakeFileEntry(path, stx);
 }
 
 }  // namespace indexed

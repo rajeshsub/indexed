@@ -1,12 +1,16 @@
 #include <QApplication>
 #include <QClipboard>
+#include <QElapsedTimer>
 #include <QHeaderView>
 #include <QMimeData>
+#include <QProxyStyle>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QTest>
 #include <QUrl>
 
 #include "ui/ResultView.h"
+#include <string>
 
 using indexed::DisplayEntry;
 using indexed::ResultModel;
@@ -33,6 +37,60 @@ std::vector<DisplayEntry> ThreeEntries() {
         MakeEntry("gamma.txt", "/", 50, 2'000'000'000ULL),
     };
 }
+
+// `count` files with only ten distinct sizes, so a Size sort has many ties,
+// and enough rows to scroll a 300-pixel-high view.
+std::vector<DisplayEntry> ManyEntries(int count) {
+    std::vector<DisplayEntry> entries;
+    entries.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        entries.push_back(
+            MakeEntry("file" + std::to_string(1000 + i) + ".txt", "/data/d" + std::to_string(i % 7),
+                      static_cast<uint64_t>(100 * (1 + i % 10)), static_cast<uint64_t>(i)));
+    }
+    return entries;
+}
+
+bool IsSortedBySizeDescending(const ResultModel& model) {
+    for (int row = 1; row < model.rowCount(); ++row) {
+        if (model.EntryAt(row - 1).sizeBytes < model.EntryAt(row).sizeBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString TopVisiblePath(const ResultView& view) {
+    return view.FullPathForRow(view.indexAt(QPoint(1, 1)).row());
+}
+
+QStringList Sorted(QStringList paths) {
+    paths.sort();
+    return paths;
+}
+
+// A double-click as the platform delivers it: press, release, double-click,
+// release. QTest::mouseDClick on a QWidget sends only the double-click event,
+// which QTreeView treats as a fresh press when no press on the same index
+// preceded it, so it never emits doubleClicked on its own.
+void DoubleClick(QWidget* viewport, QPoint pos) {
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, pos);
+    QTest::mouseDClick(viewport, Qt::LeftButton, Qt::NoModifier, pos);
+    QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, pos);
+}
+
+// What KDE's "single-click to open files" setting gives every item view:
+// the style asks for activation on a single click.
+class SingleClickActivationStyle : public QProxyStyle {
+public:
+    int styleHint(StyleHint hint, const QStyleOption* option, const QWidget* widget,
+                  QStyleHintReturn* returnData) const override {
+        if (hint == QStyle::SH_ItemView_ActivateItemOnSingleClick) {
+            return 1;
+        }
+        return QProxyStyle::styleHint(hint, option, widget, returnData);
+    }
+};
 
 }  // namespace
 
@@ -63,10 +121,23 @@ private slots:
     void restoreSelectionFollowsRowsByPathAcrossReset();
     void restoreSelectionDropsRowsThatVanished();
     void restoreSelectionReinstatesKeyboardFocus();
+    void liveRefreshWithSameRowsDoesNothing();
+    void liveRefreshWithChangedRowsKeepsSortSelectionAndTopRow();
+    void liveRefreshWhoseTopFileVanishedKeepsScrollValue();
+    void newSearchUnderASortIsSortedAfterOneReset();
+    void liveRefreshRestoresALargeSelectionQuickly();
+    void liveRefreshAtTheTopStaysAtTheTopAndShowsNewRows();
+    void newSearchClearsSelectionAndStartsAtTop();
+    void doubleClickOnARowEmitsOpenRequested();
+    void doubleClickBelowTheLastRowEmitsNothing();
+    void singleClickSelectsWithoutOpening();
 
 private:
     // Fresh view+model wired together, populated with ThreeEntries().
     ResultView* NewPopulatedView();
+    // Fresh 600x300 view+model populated with `entries` and shown; callers
+    // wait for it to be exposed.
+    ResultView* NewShownView(const std::vector<DisplayEntry>& entries);
 
     std::vector<QObject*> owned_;
 };
@@ -77,6 +148,17 @@ ResultView* TestResultView::NewPopulatedView() {
     auto* view = new ResultView;
     view->resize(800, 400);
     view->SetResultModel(model);
+    owned_.push_back(view);
+    return view;
+}
+
+ResultView* TestResultView::NewShownView(const std::vector<DisplayEntry>& entries) {
+    auto* model = new ResultModel(this);
+    model->SetEntries(entries);
+    auto* view = new ResultView;
+    view->resize(600, 300);
+    view->SetResultModel(model);
+    view->show();
     owned_.push_back(view);
     return view;
 }
@@ -379,6 +461,234 @@ void TestResultView::restoreSelectionReinstatesKeyboardFocus() {
     view->Model()->SetEntries(ThreeEntries());
     view->RestoreSelection(snapshot);
     QVERIFY(view->hasFocus());
+}
+
+// H2: a live refresh that returns what is already on screen -- in engine
+// order, as a re-run query does, under an active Size sort -- leaves the
+// view alone: no reset, same selection, current row and scroll position.
+void TestResultView::liveRefreshWithSameRowsDoesNothing() {
+    const std::vector<DisplayEntry> entries = ManyEntries(200);
+    ResultView* view = NewShownView(entries);
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->sortByColumn(ResultModel::kSize, Qt::DescendingOrder);
+    view->setCurrentIndex(view->model()->index(85, 0));
+    view->selectionModel()->select(view->model()->index(90, 0),
+                                   QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    view->scrollTo(view->model()->index(80, 0), QAbstractItemView::PositionAtTop);
+    const QStringList selected = view->SelectedFullPaths();
+    const int currentRow = view->currentIndex().row();
+    const int scroll = view->verticalScrollBar()->value();
+    QVERIFY(scroll > 0);
+
+    std::vector<DisplayEntry> refreshed(entries.rbegin(), entries.rend());
+    for (size_t i = 0; i < refreshed.size(); ++i) {
+        refreshed[i].sourceIndex = i;  // differs per search; not part of the comparison
+    }
+    QSignalSpy resetSpy(view->model(), &QAbstractItemModel::modelReset);
+    const bool changed = view->ApplyResults(refreshed, true);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(resetSpy.count(), 0);
+    QVERIFY(!changed);
+    QCOMPARE(view->SelectedFullPaths(), selected);
+    QCOMPARE(view->currentIndex().row(), currentRow);
+    QCOMPARE(view->verticalScrollBar()->value(), scroll);
+}
+
+// H3: a live refresh that does change the rows, under a Size sort. The rows
+// arrive in engine order and must be shown in size order under the same
+// arrow, after one reset, with the selection back and the file that was at
+// the top of the viewport still there -- though thirty new, larger files now
+// sort above it.
+void TestResultView::liveRefreshWithChangedRowsKeepsSortSelectionAndTopRow() {
+    const std::vector<DisplayEntry> entries = ManyEntries(200);
+    ResultView* view = NewShownView(entries);
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->sortByColumn(ResultModel::kSize, Qt::DescendingOrder);
+    view->setCurrentIndex(view->model()->index(85, 0));
+    view->selectionModel()->select(view->model()->index(90, 0),
+                                   QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    view->scrollTo(view->model()->index(80, 0), QAbstractItemView::PositionAtTop);
+    const QStringList selected = Sorted(view->SelectedFullPaths());
+    QCOMPARE(selected.size(), 2);
+    const QString currentPath = view->FullPathForRow(view->currentIndex().row());
+    const int topRow = view->indexAt(QPoint(1, 1)).row();
+    const QString topPath = TopVisiblePath(*view);
+    QVERIFY(topRow > 0);
+
+    // The old rows minus one of the smallest (far below the viewport), then
+    // thirty new files bigger than any of them.
+    std::vector<DisplayEntry> refreshed(entries.begin() + 1, entries.end());
+    for (int i = 0; i < 30; ++i) {
+        refreshed.push_back(MakeEntry("new" + std::to_string(100 + i) + ".bin", "/data/new", 5000,
+                                      static_cast<uint64_t>(i)));
+    }
+    QSignalSpy resetSpy(view->model(), &QAbstractItemModel::modelReset);
+    QVERIFY(view->ApplyResults(refreshed, true));
+    QCoreApplication::processEvents();
+
+    QCOMPARE(resetSpy.count(), 1);
+    QCOMPARE(view->header()->sortIndicatorSection(), static_cast<int>(ResultModel::kSize));
+    QCOMPARE(view->header()->sortIndicatorOrder(), Qt::DescendingOrder);
+    QCOMPARE(view->Model()->rowCount(), 229);
+    QVERIFY(IsSortedBySizeDescending(*view->Model()));
+    QCOMPARE(Sorted(view->SelectedFullPaths()), selected);
+    QCOMPARE(view->FullPathForRow(view->currentIndex().row()), currentPath);
+    QCOMPARE(TopVisiblePath(*view), topPath);
+    QCOMPARE(view->indexAt(QPoint(1, 1)).row(), topRow + 30);
+}
+
+// R9 (review D2): restoring the selection costs one selection change, not
+// one per row (which was quadratic: seconds at 10,000 selected rows).
+void TestResultView::liveRefreshRestoresALargeSelectionQuickly() {
+    const std::vector<DisplayEntry> entries = ManyEntries(10000);
+    ResultView* view = NewShownView(entries);
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->selectAll();
+    QCOMPARE(view->SelectedFullPaths().size(), 10000);
+
+    std::vector<DisplayEntry> refreshed(entries.begin() + 1, entries.end());
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY(view->ApplyResults(refreshed, true));
+    const qint64 elapsedMs = timer.elapsed();
+
+    QCOMPARE(view->SelectedFullPaths().size(), 9999);
+    QVERIFY2(elapsedMs < 1000, qPrintable(QString("took %1 ms").arg(elapsedMs)));
+}
+
+// R10 (review P6): a view scrolled to the very top stays there, so rows a
+// live refresh adds above the old first row are seen instead of hidden.
+void TestResultView::liveRefreshAtTheTopStaysAtTheTopAndShowsNewRows() {
+    const std::vector<DisplayEntry> entries = ManyEntries(200);
+    ResultView* view = NewShownView(entries);
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->sortByColumn(ResultModel::kSize, Qt::DescendingOrder);
+    view->scrollToTop();
+    QCOMPARE(view->verticalScrollBar()->value(), 0);
+
+    std::vector<DisplayEntry> refreshed = entries;
+    refreshed.push_back(MakeEntry("biggest.bin", "/data/new", 999999, 1));
+    QVERIFY(view->ApplyResults(refreshed, true));
+    QCoreApplication::processEvents();
+
+    QCOMPARE(view->verticalScrollBar()->value(), 0);
+    QCOMPARE(TopVisiblePath(*view), QString("/data/new/biggest.bin"));
+}
+
+// H4: when the file at the top of the viewport is gone after a live
+// refresh, the view keeps its vertical scroll value instead of jumping to
+// the top -- clamped when the list became too short for it.
+void TestResultView::liveRefreshWhoseTopFileVanishedKeepsScrollValue() {
+    const std::vector<DisplayEntry> entries = ManyEntries(200);
+    ResultView* view = NewShownView(entries);
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->scrollTo(view->model()->index(60, 0), QAbstractItemView::PositionAtTop);
+    QCOMPARE(view->indexAt(QPoint(1, 1)).row(), 60);
+    const int scroll = view->verticalScrollBar()->value();
+    QVERIFY(scroll > 0);
+
+    std::vector<DisplayEntry> refreshed = entries;
+    refreshed.erase(refreshed.begin() + 60);
+    QVERIFY(view->ApplyResults(refreshed, true));
+    QCoreApplication::processEvents();
+    QCOMPARE(view->verticalScrollBar()->value(), scroll);
+
+    const std::vector<DisplayEntry> shorter(entries.begin(), entries.begin() + 40);
+    QVERIFY(view->ApplyResults(shorter, true));
+    QCoreApplication::processEvents();
+    const QScrollBar* bar = view->verticalScrollBar();
+    QVERIFY(bar->maximum() > 0);
+    QVERIFY(bar->maximum() < scroll);
+    QCOMPARE(bar->value(), bar->maximum());
+}
+
+// H5: a new search while a Size sort is active shows its rows already
+// sorted, after a single model reset (SetEntries then sort() would be two).
+void TestResultView::newSearchUnderASortIsSortedAfterOneReset() {
+    ResultView* view = NewPopulatedView();
+    view->sortByColumn(ResultModel::kSize, Qt::DescendingOrder);
+    QSignalSpy resetSpy(view->model(), &QAbstractItemModel::modelReset);
+
+    std::vector<DisplayEntry> engineOrder{
+        MakeEntry("one.txt", "/x", 10, 1),
+        MakeEntry("three.txt", "/x", 300, 3),
+        MakeEntry("two.txt", "/x", 20, 2),
+    };
+    QVERIFY(view->ApplyResults(std::move(engineOrder), false));
+
+    QCOMPARE(resetSpy.count(), 1);
+    QCOMPARE(view->Model()->rowCount(), 3);
+    QCOMPARE(view->Model()->EntryAt(0).sizeBytes, 300u);
+    QCOMPARE(view->Model()->EntryAt(1).sizeBytes, 20u);
+    QCOMPARE(view->Model()->EntryAt(2).sizeBytes, 10u);
+}
+
+// H6: a new search is a fresh start: nothing left selected and the view back
+// at the top.
+void TestResultView::newSearchClearsSelectionAndStartsAtTop() {
+    ResultView* view = NewShownView(ManyEntries(200));
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    view->setCurrentIndex(view->model()->index(70, 0));
+    view->scrollTo(view->model()->index(60, 0), QAbstractItemView::PositionAtTop);
+    QVERIFY(!view->SelectedFullPaths().isEmpty());
+    QVERIFY(view->verticalScrollBar()->value() > 0);
+
+    QVERIFY(view->ApplyResults(ManyEntries(150), false));
+    QCoreApplication::processEvents();
+
+    QVERIFY(view->SelectedFullPaths().isEmpty());
+    QVERIFY(!view->currentIndex().isValid());
+    QCOMPARE(view->verticalScrollBar()->value(), 0);
+}
+
+// I1: double-clicking a row opens that file.
+void TestResultView::doubleClickOnARowEmitsOpenRequested() {
+    ResultView* view = NewPopulatedView();
+    view->show();
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    QSignalSpy spy(view, &ResultView::OpenRequested);
+
+    DoubleClick(view->viewport(), view->visualRect(view->model()->index(1, 0)).center());
+
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QString("/home/user/docs/beta.txt"));
+}
+
+// I2: double-clicking the empty area below the last row opens nothing.
+void TestResultView::doubleClickBelowTheLastRowEmitsNothing() {
+    ResultView* view = NewPopulatedView();
+    view->show();
+    QVERIFY(QTest::qWaitForWindowExposed(view));
+    const QPoint below(10, view->viewport()->height() - 5);
+    QVERIFY(!view->indexAt(below).isValid());
+    QSignalSpy spy(view, &ResultView::OpenRequested);
+
+    DoubleClick(view->viewport(), below);
+
+    QCOMPARE(spy.count(), 0);
+}
+
+// I3: a single click only selects, even when the desktop asks for
+// single-click activation (KDE's setting): opening listens to doubleClicked,
+// not activated, which that setting fires on one click.
+void TestResultView::singleClickSelectsWithoutOpening() {
+    SingleClickActivationStyle style;  // declared first so it outlives the view
+    ResultModel model;
+    model.SetEntries(ThreeEntries());
+    ResultView view;
+    view.setStyle(&style);
+    view.resize(800, 400);
+    view.SetResultModel(&model);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    QSignalSpy spy(&view, &ResultView::OpenRequested);
+
+    const QRect rect = view.visualRect(model.index(1, 0));
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+
+    QCOMPARE(view.SelectedFullPaths(), QStringList{"/home/user/docs/beta.txt"});
+    QCOMPARE(spy.count(), 0);
 }
 
 QTEST_MAIN(TestResultView)

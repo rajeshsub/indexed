@@ -8,6 +8,12 @@ add_library(indexed_core STATIC
     indexer/FanotifyMonitor.cpp
     indexer/InotifyWatcher.h
     indexer/InotifyWatcher.cpp
+    indexer/InotifyWatchBudget.h
+    indexer/InotifyWatchBudget.cpp
+    indexer/MonitorScope.h
+    indexer/MonitorScope.cpp
+    indexer/ReindexSchedule.h
+    indexer/ReindexSchedule.cpp
     indexer/Indexer.h
     indexer/Indexer.cpp
     indexer/StatusFile.h
@@ -65,6 +71,8 @@ target_include_directories(indexed_core
 target_link_libraries(indexed_core
     PUBLIC
         re2::re2
+        absl::flat_hash_map
+        absl::hash
         utf8proc
         PkgConfig::BLKID
 )

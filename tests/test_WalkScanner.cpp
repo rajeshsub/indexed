@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -420,3 +421,56 @@ TEST(WalkScanner, MixedFileAndDirectoryRootsBothContribute) {
 // indexed-plan.md §7.1 (compare st_dev against the root's captured st_dev,
 // descend anyway when the child directory is itself a selected root) but is
 // a documented coverage gap rather than faked with a fake filesystem.
+
+// C1 (gaps.md #13): a live Added event for a directory must index the
+// directory itself; Scan() would walk its contents instead.
+TEST(WalkScanner, StatPathOnADirectoryReturnsTheDirectoryItself) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string dir = tempDir.Path() + "/.newfolder";
+    fs::create_directories(dir + "/child");
+    WriteFile(dir + "/child/file.txt", "x");
+
+    WalkScanner scanner;
+    const std::optional<FileEntry> entry = scanner.StatPath(dir);
+
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->path, dir);
+    EXPECT_EQ(entry->name, ".newfolder");
+    EXPECT_NE(entry->attributes & kAttrDirectory, 0u);
+    EXPECT_NE(entry->attributes & kAttrHidden, 0u);
+    EXPECT_GT(entry->lastModified, 0u);
+}
+
+// C2
+TEST(WalkScanner, StatPathOnAFileReturnsItsSizeAndMtime) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string filePath = tempDir.Path() + "/report.pdf";
+    WriteFile(filePath, "twelve bytes");
+
+    WalkScanner scanner;
+    const std::optional<FileEntry> entry = scanner.StatPath(filePath);
+
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->path, filePath);
+    EXPECT_EQ(entry->name, "report.pdf");
+    EXPECT_EQ(entry->size, std::string("twelve bytes").size());
+    EXPECT_GT(entry->lastModified, 0u);
+    EXPECT_EQ(entry->attributes & kAttrDirectory, 0u);
+}
+
+// C3
+TEST(WalkScanner, StatPathReturnsNothingForAMissingPathOrASymlink) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string target = tempDir.Path() + "/target.txt";
+    WriteFile(target, "x");
+    const std::string link = tempDir.Path() + "/link.txt";
+    fs::create_symlink(target, link);
+
+    WalkScanner scanner;
+    EXPECT_FALSE(scanner.StatPath(tempDir.Path() + "/missing.txt").has_value());
+    EXPECT_FALSE(scanner.StatPath(link).has_value());
+    EXPECT_TRUE(scanner.StatPath(target).has_value());  // the guard above isn't vacuous
+}

@@ -2,13 +2,19 @@
 
 #include <poll.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include "settings/PathUtils.h"
 #include <cerrno>
 #include <filesystem>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace indexed {
@@ -18,11 +24,20 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr int kPollTimeoutMs = 150;
-constexpr uint32_t kWatchMask =
-    IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_CLOSE_WRITE;
+// IN_CLOSE_WRITE, not IN_MODIFY: one Modified per completed write rather than
+// one per write() call (a download or a build would otherwise refresh the
+// results hundreds of times a second; docs/adr/0015). IN_ONLYDIR and
+// IN_DONT_FOLLOW make the kernel refuse anything that turned into a file or a
+// symlink between our lstat and the watch.
+constexpr uint32_t kWatchMask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                                IN_CLOSE_WRITE | IN_ONLYDIR | IN_DONT_FOLLOW;
 // Matches WalkScanner's getdents buffer sizing convention: a generous fixed
 // size rather than trying to size exactly for one event.
 constexpr size_t kEventBufferSize = 65536;
+// When the kernel's own limit runs out, this share of the budget's watches
+// is given back so other programs (the desktop, file managers) can watch
+// again (docs/adr/0015).
+constexpr size_t kReserveDivisor = 10;
 
 std::string JoinPath(const std::string& dir, std::string_view name) {
     if (dir.size() == 1 && dir.front() == '/') {
@@ -31,143 +46,370 @@ std::string JoinPath(const std::string& dir, std::string_view name) {
     return dir + "/" + std::string(name);
 }
 
-// Tracks which filesystem paths are currently watched, in both directions:
-// wd -> path to reconstruct full paths from events (an inotify event only
-// carries a wd + a relative name), and path -> wd to find the watch for a
-// directory that's being deleted/moved away so it can be torn down.
+// True for a directory WalkScanner would descend into from a root on
+// `rootDev`: a real directory (lstat, so never a symlink) on the same
+// filesystem. Mounts and btrfs subvolumes have their own st_dev.
+bool IsSameFilesystemDirectory(const std::string& path, dev_t rootDev) {
+    struct stat st{};
+    return lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_dev == rootDev;
+}
+
+// Every watch this session holds, by wd. A watch is attached while the
+// directory it names is in the tree at a known path: events from it are
+// reported, under that path. A watch is detached while its directory is on
+// the move (between a MOVED_FROM and its MOVED_TO) or gone (deleted, its
+// IN_IGNORED still to come): events from it are dropped, and its path is
+// free for a new directory to be watched at.
 class WatchTable {
 public:
-    void Add(int wd, const std::string& path) {
-        wdToPath_[wd] = path;
-        pathToWd_[path] = wd;
-    }
-
-    // Removes by wd. Used both when we explicitly rm_watch a directory and
-    // when the kernel reports IN_IGNORED (a watch it auto-removed, e.g. on
-    // deletion) -- either way our bookkeeping must not go stale.
-    void RemoveByWd(int wd) {
-        auto it = wdToPath_.find(wd);
-        if (it == wdToPath_.end()) {
-            return;
+    // Records a new watch at `path`. Returns false when `wd` was already
+    // held (inotify_add_watch returns the existing wd for an inode it
+    // already watches): it is re-attached at `path` and no new watch exists.
+    bool Add(int wd, const std::string& path) {
+        const bool isNew = byWd_.count(wd) == 0;
+        if (!isNew) {
+            Detach(wd);
         }
-        pathToWd_.erase(it->second);
-        wdToPath_.erase(it);
+        Attach(wd, path);
+        if (isNew) {
+            addOrder_.push_back(wd);
+            CompactAddOrder();
+        }
+        return isNew;
     }
 
-    std::string PathFor(int wd) const {
-        auto it = wdToPath_.find(wd);
-        return it != wdToPath_.end() ? it->second : std::string();
-    }
-
-    size_t Size() const { return wdToPath_.size(); }
-
-    bool WdFor(const std::string& path, int& outWd) const {
-        auto it = pathToWd_.find(path);
-        if (it == pathToWd_.end()) {
+    // Forgets `wd`. True if it was held, so its budget slot is returned
+    // exactly once whether we removed it or the kernel did (IN_IGNORED).
+    bool Remove(int wd) {
+        if (byWd_.count(wd) == 0) {
             return false;
         }
-        outWd = it->second;
+        Detach(wd);
+        byWd_.erase(wd);
         return true;
     }
 
+    // The path events from `wd` are reported under, or nullptr if `wd` is
+    // detached or unknown.
+    const std::string* AttachedPathFor(int wd) const {
+        const auto it = byWd_.find(wd);
+        return it != byWd_.end() && it->second.attached ? &it->second.path : nullptr;
+    }
+
+    bool IsAttached(const std::string& path) const { return attached_.count(path) != 0; }
+
+    // The watch attached at `path`, or -1.
+    int AttachedWd(const std::string& path) const {
+        const auto it = attached_.find(path);
+        return it != attached_.end() ? it->second : -1;
+    }
+
+    // Detaches the watches on `dir` and beneath it, returning their wds.
+    std::vector<int> DetachUnder(const std::string& dir) {
+        std::vector<int> wds = AttachedUnder(dir);
+        for (int wd : wds) {
+            Detach(wd);
+        }
+        return wds;
+    }
+
+    // Re-attaches watches detached from beneath `from` at the same place
+    // beneath `to` (a directory renamed within the tree: its watches follow
+    // the inode). Watches since forgotten are skipped.
+    void ReattachUnder(const std::vector<int>& wds, const std::string& from,
+                       const std::string& to) {
+        for (int wd : wds) {
+            const auto it = byWd_.find(wd);
+            if (it == byWd_.end() || it->second.attached) {
+                continue;
+            }
+            Attach(wd, to + it->second.path.substr(from.size()));
+        }
+    }
+
+    // Up to `count` of the most recently added watches, newest first, never
+    // `keepWd`.
+    std::vector<int> NewestExcept(size_t count, int keepWd) const {
+        std::vector<int> wds;
+        for (auto it = addOrder_.rbegin(); it != addOrder_.rend() && wds.size() < count; ++it) {
+            if (*it != keepWd && byWd_.count(*it) != 0) {
+                wds.push_back(*it);
+            }
+        }
+        return wds;
+    }
+
+    size_t Size() const { return byWd_.size(); }
+
 private:
-    std::unordered_map<int, std::string> wdToPath_;
-    std::unordered_map<std::string, int> pathToWd_;
+    struct Watch {
+        std::string path;
+        bool attached = false;
+    };
+
+    void Attach(int wd, const std::string& path) {
+        const auto displaced = attached_.find(path);
+        if (displaced != attached_.end()) {
+            // A directory replaced another at this path (rename over it):
+            // the old one's watch is on its way out.
+            byWd_[displaced->second].attached = false;
+            attached_.erase(displaced);
+        }
+        Watch& watch = byWd_[wd];
+        watch.path = path;
+        watch.attached = true;
+        attached_[path] = wd;
+    }
+
+    void Detach(int wd) {
+        Watch& watch = byWd_[wd];
+        if (watch.attached) {
+            attached_.erase(watch.path);
+            watch.attached = false;
+        }
+    }
+
+    // Ordered map, so a subtree is a contiguous range: `dir` itself, then
+    // [dir + "/", dir + "0"), '0' being the byte after '/'.
+    std::vector<int> AttachedUnder(const std::string& dir) const {
+        std::vector<int> wds;
+        const auto self = attached_.find(dir);
+        if (self != attached_.end()) {
+            wds.push_back(self->second);
+        }
+        const std::string prefix = dir == "/" ? dir : dir + "/";
+        const std::string end = prefix.substr(0, prefix.size() - 1) + "0";
+        for (auto it = attached_.lower_bound(prefix); it != attached_.end() && it->first < end;
+             ++it) {
+            wds.push_back(it->second);
+        }
+        return wds;
+    }
+
+    // addOrder_ keeps forgotten wds until they outnumber the live ones.
+    void CompactAddOrder() {
+        if (addOrder_.size() <= 2 * byWd_.size() + 64) {
+            return;
+        }
+        std::erase_if(addOrder_, [this](int wd) { return byWd_.count(wd) == 0; });
+    }
+
+    std::unordered_map<int, Watch> byWd_;
+    std::map<std::string, int> attached_;
+    std::vector<int> addOrder_;
 };
 
-// A MOVED_FROM event buffered within the current read() batch, awaiting a
-// possible matching MOVED_TO (same cookie) later in the same batch.
+// A MOVED_FROM awaiting its MOVED_TO. The kernel queues the two back to
+// back, so any other event in between means it has none: it moved out.
 struct PendingMove {
+    uint32_t cookie = 0;
     std::string path;
     bool isDir = false;
+    std::vector<int> detachedWds;
 };
 
-// Adds a watch for `dir` itself. Returns false (and, if the failure was
-// specifically ENOSPC, flips *limitExceeded) without throwing/crashing --
-// per §7.2, hitting fs.inotify.max_user_watches just means that one
-// directory's contents won't get live updates; everything else watched
-// successfully keeps working.
-bool AddWatch(int fd, const std::string& dir, WatchTable& watches,
-              std::atomic<bool>& limitExceeded) {
-    int wd = inotify_add_watch(fd, dir.c_str(), kWatchMask);
-    if (wd < 0) {
-        if (errno == ENOSPC) {
-            limitExceeded.store(true, std::memory_order_relaxed);
+enum class AddResult { Watched, Refused, Failed };
+
+// The watches of one StartMonitoring call, and the scope rules they follow
+// (docs/adr/0015): the root and every directory beneath it on the root's
+// filesystem, minus excluded folders and symlinks, each drawn from the shared
+// budget.
+class WatchSession {
+public:
+    WatchSession(int fd, dev_t rootDev, const std::vector<std::string>& excludedPaths,
+                 InotifyWatchBudget& budget, std::atomic<bool>& limitExceeded,
+                 const std::atomic<bool>& stopToken)
+        : fd_(fd),
+          rootDev_(rootDev),
+          excludedPaths_(excludedPaths),
+          budget_(budget),
+          limitExceeded_(limitExceeded),
+          stopToken_(stopToken) {}
+
+    WatchSession(const WatchSession&) = delete;
+    WatchSession& operator=(const WatchSession&) = delete;
+
+    bool IsExcluded(std::string_view path) const { return IsPathExcluded(path, excludedPaths_); }
+
+    // Watches the root and its tree. False if the root itself could not be
+    // watched, so nothing in it is.
+    bool WatchRoot(const std::string& root) {
+        // IN_MOVE_SELF on the root only: a root renamed away is gone from
+        // its path (moved subfolders are reported by their parents).
+        if (AddWatch(root, IN_MOVE_SELF) != AddResult::Watched) {
+            return false;
         }
-        return false;
+        rootWd_ = watches_.AttachedWd(root);
+        WatchTree(root);
+        return true;
     }
-    watches.Add(wd, dir);
-    return true;
-}
 
-// Recursively adds watches for `root` and every non-symlink subdirectory
-// beneath it, mirroring WalkScanner's no-follow-symlinks policy (symlinks
-// are never watched, never descended into). Used both for the initial tree
-// walk and to (re-)watch a subtree that appeared live via IN_CREATE or
-// IN_MOVED_TO. inotify_add_watch is idempotent per-inode: re-adding a
-// directory that's already watched (e.g. a directory renamed within the
-// tree, whose nested watches survive the rename since they're keyed by
-// inode, not path) just updates its mask and returns the existing wd, which
-// self-heals this table's path entry to the new location.
-void AddWatchesRecursive(int fd, const std::string& root, WatchTable& watches,
-                         std::atomic<bool>& limitExceeded, const std::atomic<bool>& stopToken) {
-    AddWatch(fd, root, watches, limitExceeded);
-
-    std::error_code walkEc;
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied,
-                                        walkEc);
-    fs::recursive_directory_iterator end;
-    for (; !walkEc && it != end; it.increment(walkEc)) {
-        if (stopToken.load(std::memory_order_relaxed)) {
-            return;  // monitoring is being stopped; don't finish a whole-tree walk
+    // Watches `dir` and every in-scope directory beneath it. Stops at the
+    // first refusal from the budget or the kernel: past that point nothing
+    // more can be watched, so walking on would only cost time.
+    void WatchTree(const std::string& dir) {
+        if (AddWatch(dir) != AddResult::Watched) {
+            return;
         }
-        const fs::directory_entry& entry = *it;
-        std::error_code symEc;
-        if (entry.is_symlink(symEc) || symEc) {
-            continue;  // never followed, never watched
-        }
-        std::error_code dirEc;
-        if (entry.is_directory(dirEc) && !dirEc) {
-            AddWatch(fd, entry.path().string(), watches, limitExceeded);
+        std::error_code walkEc;
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied,
+                                            walkEc);
+        for (; !walkEc && it != fs::recursive_directory_iterator(); it.increment(walkEc)) {
+            if (stopToken_.load(std::memory_order_relaxed)) {
+                return;  // monitoring is being stopped; don't finish a whole-tree walk
+            }
+            std::error_code ec;
+            if (it->is_symlink(ec) || ec || !it->is_directory(ec) || ec) {
+                continue;  // symlinks are never followed, never watched
+            }
+            const std::string path = it->path().string();
+            if (IsExcluded(path) || !IsSameFilesystemDirectory(path, rootDev_)) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (AddWatch(path) == AddResult::Refused) {
+                return;
+            }
         }
     }
-}
 
-// Handles a directory that appeared inside the watched tree live (IN_CREATE
-// or IN_MOVED_TO with IN_ISDIR): add watches for it and its subtree, then
-// emit an Added for everything already inside it.
-//
-// The emit is not redundant with the IN_CREATE/IN_MOVED_TO that triggered
-// this. Between the directory being created (or moved in) and
-// inotify_add_watch registering a watch on it, the kernel generates no
-// events for anything happening inside it -- so a `mkdir d && touch d/f`
-// pair, or an `mv` of an already-populated directory into the tree, would
-// otherwise lose `f` entirely. Walking the current contents here closes
-// that window. Re-emitting an entry that a later event also reports is
-// harmless: the consumer (Indexer::ApplyChangeEvent) re-stats and
-// ApplyAdds, which is idempotent.
-void WatchAndEmitNewSubtree(int fd, const std::string& dir, WatchTable& watches,
-                            std::atomic<bool>& limitExceeded, const ChangeCallback& onChange,
-                            const std::atomic<bool>& stopToken) {
-    AddWatchesRecursive(fd, dir, watches, limitExceeded, stopToken);
-
-    std::error_code walkEc;
-    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, walkEc);
-    fs::recursive_directory_iterator end;
-    for (; !walkEc && it != end; it.increment(walkEc)) {
-        if (stopToken.load(std::memory_order_relaxed)) {
-            return;  // monitoring is being stopped
+    // A directory moved into the tree: watched under the usual rules. Its
+    // contents are not reported; the event covers its subtree and Indexer
+    // walks it.
+    void WatchMovedInTree(const std::string& dir) {
+        if (IsSameFilesystemDirectory(dir, rootDev_)) {
+            WatchTree(dir);
         }
-        const fs::directory_entry& entry = *it;
-        std::error_code symEc;
-        if (entry.is_symlink(symEc) || symEc) {
-            continue;  // never followed (mirrors WalkScanner / AddWatchesRecursive)
-        }
-        onChange(FileChangeEvent{FileChangeType::Added, entry.path().string(), std::string()});
     }
-}
+
+    // Handles a directory created inside the watched tree live (IN_CREATE
+    // with IN_ISDIR), already reported by the caller: watch its subtree,
+    // then emit an Added for everything already inside it.
+    //
+    // The emit is not redundant with the IN_CREATE that triggered this.
+    // Between the directory being created and inotify_add_watch registering
+    // a watch on it, the kernel generates no events for anything happening
+    // inside it -- so a `mkdir d && touch d/f` pair would otherwise lose `f`
+    // entirely. Walking the current contents here closes that window.
+    // Re-emitting an entry that a later event also reports is harmless: the
+    // consumer (Indexer::ApplyChangeEvent) re-stats and ApplyAdds, which
+    // replaces the entry. Entries are emitted even once the budget is spent:
+    // the index stays right, only later changes inside unwatched folders are
+    // missed.
+    void WatchAndEmitNewSubtree(const std::string& dir, const ChangeCallback& onChange) {
+        if (!IsSameFilesystemDirectory(dir, rootDev_)) {
+            return;  // another filesystem: listed (by the caller), never entered
+        }
+        WatchTree(dir);
+
+        std::error_code walkEc;
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied,
+                                            walkEc);
+        for (; !walkEc && it != fs::recursive_directory_iterator(); it.increment(walkEc)) {
+            if (stopToken_.load(std::memory_order_relaxed)) {
+                return;  // monitoring is being stopped
+            }
+            std::error_code ec;
+            if (it->is_symlink(ec) || ec) {
+                continue;  // never followed (mirrors WalkScanner / WatchTree)
+            }
+            const std::string path = it->path().string();
+            if (IsExcluded(path)) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            onChange(FileChangeEvent{FileChangeType::Added, path, std::string()});
+            if (it->is_directory(ec) && !IsSameFilesystemDirectory(path, rootDev_)) {
+                it.disable_recursion_pending();
+            }
+        }
+    }
+
+    // Detaches the watches on `dir` and beneath it (see WatchTable).
+    std::vector<int> DetachTree(const std::string& dir) { return watches_.DetachUnder(dir); }
+
+    void ReattachTree(const std::vector<int>& wds, const std::string& from, const std::string& to) {
+        watches_.ReattachUnder(wds, from, to);
+    }
+
+    // Removes watches that left the tree, returning their slots now rather
+    // than when their IN_IGNORED arrives.
+    void RemoveWatches(const std::vector<int>& wds) {
+        for (int wd : wds) {
+            inotify_rm_watch(fd_, wd);
+            OnWatchGone(wd);
+        }
+    }
+
+    // The kernel dropped `wd` (IN_IGNORED), or we removed it.
+    void OnWatchGone(int wd) {
+        if (watches_.Remove(wd)) {
+            budget_.Release();
+        }
+    }
+
+    const std::string* AttachedPathFor(int wd) const { return watches_.AttachedPathFor(wd); }
+
+    int RootWd() const { return rootWd_; }
+
+    size_t WatchCount() const { return watches_.Size(); }
+
+    // Returns every slot still held. Call once, before closing the fd.
+    void ReleaseAll() { budget_.Release(watches_.Size()); }
+
+private:
+    AddResult AddWatch(const std::string& dir, uint32_t extraMask = 0) {
+        if (watches_.IsAttached(dir)) {
+            return AddResult::Watched;
+        }
+        if (!budget_.TryAcquire()) {
+            limitExceeded_.store(true, std::memory_order_relaxed);
+            return AddResult::Refused;
+        }
+        const int wd = inotify_add_watch(fd_, dir.c_str(), kWatchMask | extraMask);
+        if (wd < 0) {
+            const int error = errno;
+            budget_.Release();
+            if (error == ENOSPC) {
+                OnKernelLimitReached();
+                return AddResult::Refused;
+            }
+            return AddResult::Failed;  // e.g. vanished or unreadable: skip just this one
+        }
+        if (!watches_.Add(wd, dir)) {
+            budget_.Release();  // an inode we already watch: no new watch exists
+        }
+        return AddResult::Watched;
+    }
+
+    // fs.inotify.max_user_watches ran out before the budget did: other
+    // programs hold the rest. Keeping everything would leave them none
+    // (desktops then ask the user to raise the limit), so give back a tenth
+    // of the budget, newest watches first and never the root, and cap the
+    // budget where it now stands so it doesn't take them again.
+    void OnKernelLimitReached() {
+        limitExceeded_.store(true, std::memory_order_relaxed);
+        RemoveWatches(watches_.NewestExcept(budget_.Limit() / kReserveDivisor, rootWd_));
+        budget_.CapAt(budget_.InUse());
+    }
+
+    const int fd_;
+    const dev_t rootDev_;
+    const std::vector<std::string>& excludedPaths_;
+    InotifyWatchBudget& budget_;
+    std::atomic<bool>& limitExceeded_;
+    const std::atomic<bool>& stopToken_;
+    WatchTable watches_;
+    int rootWd_ = -1;
+};
 
 }  // namespace
+
+InotifyWatcher::InotifyWatcher(std::shared_ptr<InotifyWatchBudget> budget)
+    : budget_(std::move(budget)) {}
+
+InotifyWatcher::InotifyWatcher()
+    : InotifyWatcher(std::make_shared<InotifyWatchBudget>(InotifyWatchBudget::FromSystemLimit())) {}
 
 bool InotifyWatcher::IsAvailable(const std::string& root) const {
     std::error_code ec;
@@ -182,118 +424,174 @@ bool InotifyWatcher::IsAvailable(const std::string& root) const {
     return true;
 }
 
-void InotifyWatcher::StartMonitoring(const std::string& root, ChangeCallback onChange,
+void InotifyWatcher::StartMonitoring(const MonitorRequest& request,
                                      const std::atomic<bool>& stopToken) {
-    std::error_code rootEc;
-    if (!fs::is_directory(root, rootEc) || rootEc) {
+    const std::string& root = request.root;
+    const ChangeCallback& onChange = request.onChange;
+    const auto reportCoverage = [&](const MonitorCoverage& coverage) {
+        if (request.onCoverage) {
+            request.onCoverage(coverage);
+        }
+    };
+
+    struct stat rootStat{};
+    if (lstat(root.c_str(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode)) {
         return;
     }
 
-    int fd = inotify_init1(IN_NONBLOCK);
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) {
         return;
     }
 
-    WatchTable watches;
-    AddWatchesRecursive(fd, root, watches, watchLimitExceeded_, stopToken);
-    initialWatchCount_.store(watches.Size());
+    WatchSession session(fd, rootStat.st_dev, request.excludedPaths, *budget_, watchLimitExceeded_,
+                         stopToken);
+    // An excluded root has nothing in scope to watch, which is complete.
+    const bool rootWatched = session.IsExcluded(root) || session.WatchRoot(root);
+    initialWatchCount_.store(session.WatchCount());
+    bool eventsLost = false;
+    const auto isComplete = [&] {
+        return rootWatched && !eventsLost && !watchLimitExceeded_.load(std::memory_order_relaxed);
+    };
+    bool reportedComplete = isComplete();
+    reportCoverage(MonitorCoverage{reportedComplete, session.WatchCount()});
 
     std::vector<char> buffer(kEventBufferSize);
+    std::optional<PendingMove> pendingMove;
+    // An unpaired MOVED_FROM left the tree (§7.2): report it removed, with
+    // its whole subtree if it was a directory, and drop its watches.
+    const auto flushPendingMove = [&] {
+        if (!pendingMove.has_value()) {
+            return;
+        }
+        FileChangeEvent removed{FileChangeType::Removed, pendingMove->path, std::string()};
+        removed.coversSubtree = pendingMove->isDir;
+        onChange(removed);
+        session.RemoveWatches(pendingMove->detachedWds);
+        pendingMove.reset();
+    };
 
-    while (!stopToken.load(std::memory_order_relaxed)) {
+    // Paths whose watch the kernel dropped in this batch: a folder deleted
+    // with its contents (rm -rf) loses its watch before its parent reports
+    // the deletion, and its contents were reported through that watch.
+    std::unordered_set<std::string> droppedWatchPaths;
+    bool rootLost = false;
+
+    while (!rootLost && !stopToken.load(std::memory_order_relaxed)) {
         struct pollfd pfd{fd, POLLIN, 0};
         int pollRc = poll(&pfd, 1, kPollTimeoutMs);
         if (pollRc <= 0) {
             continue;  // timeout or EINTR/error: loop back and recheck stopToken
         }
 
-        // One "batch" is everything drainable from this poll wakeup.
-        // Buffered here so a MOVED_FROM can be paired with a MOVED_TO
-        // carrying the same cookie later in the same batch (§7.2).
-        std::unordered_map<uint32_t, PendingMove> pendingMovedFrom;
-
         ssize_t nread = read(fd, buffer.data(), buffer.size());
-        while (nread > 0) {
+        while (nread > 0 && !rootLost) {
             ssize_t offset = 0;
-            while (offset < nread) {
+            while (offset < nread && !rootLost) {
                 auto* event = reinterpret_cast<struct inotify_event*>(buffer.data() + offset);
                 offset += static_cast<ssize_t>(sizeof(struct inotify_event) + event->len);
 
-                if ((event->mask & IN_IGNORED) != 0) {
-                    watches.RemoveByWd(event->wd);
-                    continue;
+                const bool isMovedTo = (event->mask & IN_MOVED_TO) != 0;
+                if (pendingMove.has_value() &&
+                    !(isMovedTo && event->cookie == pendingMove->cookie)) {
+                    flushPendingMove();
                 }
                 if ((event->mask & IN_Q_OVERFLOW) != 0) {
-                    continue;  // some events lost; nothing addressable here
+                    eventsLost = true;  // the kernel dropped events: some changes are missed
+                    continue;
+                }
+                if (event->wd == session.RootWd() &&
+                    (event->mask & (IN_IGNORED | IN_MOVE_SELF | IN_UNMOUNT)) != 0) {
+                    // The root was deleted, renamed away or unmounted: nothing
+                    // at its path is watched any more. End, reported
+                    // incomplete; a later restart watches whatever is there.
+                    rootLost = true;
+                    continue;
+                }
+                if ((event->mask & IN_IGNORED) != 0) {
+                    if (const std::string* gone = session.AttachedPathFor(event->wd)) {
+                        droppedWatchPaths.insert(*gone);
+                    }
+                    session.OnWatchGone(event->wd);
+                    continue;
                 }
 
-                std::string parentPath = watches.PathFor(event->wd);
-                if (parentPath.empty()) {
-                    continue;  // watch we no longer track (already removed)
+                const std::string* parentPath = session.AttachedPathFor(event->wd);
+                if (parentPath == nullptr) {
+                    continue;  // a watch that left the tree or is on the move
                 }
-                std::string name = event->len > 0 ? std::string(event->name) : std::string();
-                std::string path = name.empty() ? parentPath : JoinPath(parentPath, name);
-                bool isDir = (event->mask & IN_ISDIR) != 0;
+                const std::string path =
+                    event->len > 0 ? JoinPath(*parentPath, event->name) : *parentPath;
+                const bool isDir = (event->mask & IN_ISDIR) != 0;
+
+                // An excluded folder's parent is watched, so the folder's
+                // own creation, deletion or renaming still arrives here. It
+                // is out of scope: never reported, never watched. A rename
+                // onto an excluded path leaves its MOVED_FROM unpaired, so it
+                // is reported as moved out of the tree.
+                if (session.IsExcluded(path)) {
+                    continue;
+                }
 
                 if ((event->mask & IN_CREATE) != 0) {
                     onChange(FileChangeEvent{FileChangeType::Added, path, std::string()});
                     if (isDir) {
-                        WatchAndEmitNewSubtree(fd, path, watches, watchLimitExceeded_, onChange,
-                                               stopToken);
+                        session.WatchAndEmitNewSubtree(path, onChange);
                     }
                 } else if ((event->mask & IN_DELETE) != 0) {
-                    // If `path` was itself a watched directory, its own
-                    // watch generates IN_DELETE_SELF + IN_IGNORED
-                    // independently, which the IN_IGNORED branch above
-                    // cleans up from the table -- no extra bookkeeping
-                    // needed here.
-                    onChange(FileChangeEvent{FileChangeType::Removed, path, std::string()});
-                } else if ((event->mask & IN_MOVED_FROM) != 0) {
-                    pendingMovedFrom[event->cookie] = PendingMove{path, isDir};
-                } else if ((event->mask & IN_MOVED_TO) != 0) {
-                    auto pendingIt = pendingMovedFrom.find(event->cookie);
-                    if (pendingIt != pendingMovedFrom.end()) {
-                        onChange(
-                            FileChangeEvent{FileChangeType::Renamed, path, pendingIt->second.path});
-                        pendingMovedFrom.erase(pendingIt);
-                    } else {
-                        // Lone MOVED_TO: moved in from outside the watched
-                        // tree (§7.2), report as Added.
-                        onChange(FileChangeEvent{FileChangeType::Added, path, std::string()});
-                    }
+                    FileChangeEvent removed{FileChangeType::Removed, path, std::string()};
                     if (isDir) {
-                        // A directory moved in may already be populated;
-                        // emit its contents (see WatchAndEmitNewSubtree). On
-                        // an in-tree rename this re-emits entries the moved
-                        // subtree's surviving watches will also report, which
-                        // is idempotent downstream.
-                        WatchAndEmitNewSubtree(fd, path, watches, watchLimitExceeded_, onChange,
-                                               stopToken);
+                        // Its watch goes now, so a directory made at the same
+                        // path before the IN_IGNORED arrives is watched
+                        // afresh. A folder that was watched had its contents'
+                        // deletions reported; one that wasn't covers its
+                        // subtree.
+                        const std::vector<int> wds = session.DetachTree(path);
+                        const bool wasWatched = !wds.empty() || droppedWatchPaths.erase(path) != 0;
+                        removed.coversSubtree = !wasWatched;
+                        session.RemoveWatches(wds);
                     }
-                } else if ((event->mask & (IN_MODIFY | IN_CLOSE_WRITE)) != 0) {
+                    onChange(removed);
+                } else if ((event->mask & IN_MOVED_FROM) != 0) {
+                    pendingMove =
+                        PendingMove{event->cookie, path, isDir,
+                                    isDir ? session.DetachTree(path) : std::vector<int>{}};
+                } else if (isMovedTo) {
+                    if (pendingMove.has_value()) {
+                        // Renamed within the tree: its watches follow it.
+                        session.ReattachTree(pendingMove->detachedWds, pendingMove->path, path);
+                        FileChangeEvent renamed{FileChangeType::Renamed, path, pendingMove->path};
+                        renamed.coversSubtree = isDir;
+                        pendingMove.reset();
+                        onChange(renamed);
+                    } else {
+                        // Moved in from outside the watched tree (§7.2).
+                        if (isDir) {
+                            session.WatchMovedInTree(path);
+                        }
+                        FileChangeEvent added{FileChangeType::Added, path, std::string()};
+                        added.coversSubtree = isDir;
+                        onChange(added);
+                    }
+                } else if ((event->mask & IN_CLOSE_WRITE) != 0) {
                     onChange(FileChangeEvent{FileChangeType::Modified, path, std::string()});
                 }
             }
+            if (stopToken.load(std::memory_order_relaxed)) {
+                break;  // a steady stream of events must not hold up a stop
+            }
             nread = read(fd, buffer.data(), buffer.size());
         }
+        flushPendingMove();
+        droppedWatchPaths.clear();
 
-        // Anything left unmatched at the end of this batch moved outside
-        // the watched tree (§7.2: "a lone IN_MOVED_FROM ... moved outside
-        // the watched tree"): report as Removed, and if it was a directory,
-        // stop watching it.
-        for (const auto& cookieAndPending : pendingMovedFrom) {
-            const PendingMove& pending = cookieAndPending.second;
-            onChange(FileChangeEvent{FileChangeType::Removed, pending.path, std::string()});
-            if (pending.isDir) {
-                int wd = -1;
-                if (watches.WdFor(pending.path, wd)) {
-                    inotify_rm_watch(fd, wd);
-                    watches.RemoveByWd(wd);
-                }
-            }
+        if (reportedComplete && (rootLost || !isComplete())) {
+            reportedComplete = false;
+            reportCoverage(MonitorCoverage{false, session.WatchCount()});
         }
     }
 
+    session.ReleaseAll();
     close(fd);
 }
 

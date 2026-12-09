@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QDialog>
 
+#include "indexer/InotifyWatchBudget.h"
 #include "indexer/InotifyWatcher.h"
 #include "indexer/WalkScanner.h"
 #include "platform/MountEnumerator.h"
@@ -82,10 +83,14 @@ int main(int argc, char* argv[]) {
     indexed::SearchEngine engine;
     indexed::WalkScanner scanner;
 
+    // One watch budget for every root, so the process as a whole never holds
+    // more than half of fs.inotify.max_user_watches (docs/adr/0015).
+    auto watchBudget = std::make_shared<indexed::InotifyWatchBudget>(
+        indexed::InotifyWatchBudget::FromSystemLimit());
     indexed::MainWindow window(
         settings, store, engine, scanner,
-        [](const std::string&) -> std::unique_ptr<indexed::IChangeMonitor> {
-            return std::make_unique<indexed::InotifyWatcher>();
+        [watchBudget](const std::string&) -> std::unique_ptr<indexed::IChangeMonitor> {
+            return std::make_unique<indexed::InotifyWatcher>(watchBudget);
         },
         indexed::MainWindow::RunFileOperation, {"pkexec", "indexed-helper"}, dirs.indexPath,
         dirs.logPath);

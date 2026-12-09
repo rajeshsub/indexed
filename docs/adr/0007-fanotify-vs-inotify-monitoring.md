@@ -1,5 +1,8 @@
 Status: Accepted
 
+Amended by `docs/adr/0015-live-monitoring-scope-and-refresh.md`: inotify watch scope and budget,
+the partial-coverage notice and the in-session reindex that implement the degraded mode below.
+
 ## Context
 
 winindex keeps its index current via the NTFS USN journal: a persistent, replayable,

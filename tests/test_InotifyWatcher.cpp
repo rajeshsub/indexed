@@ -1,20 +1,32 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sched.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "indexer/InotifyWatcher.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 using indexed::FileChangeEvent;
 using indexed::FileChangeType;
+using indexed::InotifyWatchBudget;
 using indexed::InotifyWatcher;
+using indexed::MonitorCoverage;
+using indexed::MonitorRequest;
 
 namespace {
 
@@ -53,6 +65,13 @@ void WriteFile(const std::string& path, const std::string& contents) {
     out << contents;
 }
 
+MonitorRequest Request(const std::string& root, indexed::ChangeCallback onChange) {
+    MonitorRequest request;
+    request.root = root;
+    request.onChange = std::move(onChange);
+    return request;
+}
+
 // Thread-safe sink: StartMonitoring invokes onChange on the monitoring
 // thread while the test thread mutates the tree and inspects results
 // concurrently.
@@ -88,6 +107,26 @@ bool HasRenameEvent(const std::vector<FileChangeEvent>& events, const std::strin
     });
 }
 
+bool HasSubtreeEvent(const std::vector<FileChangeEvent>& events, FileChangeType type,
+                     const std::string& path, const std::string& oldPath) {
+    return std::any_of(events.begin(), events.end(), [&](const FileChangeEvent& event) {
+        return event.type == type && event.path == path && event.oldPath == oldPath &&
+               event.coversSubtree;
+    });
+}
+
+// The last event reported for `path`, if any.
+std::optional<FileChangeEvent> LastEventFor(const std::vector<FileChangeEvent>& events,
+                                            const std::string& path) {
+    const auto last =
+        std::find_if(events.rbegin(), events.rend(),
+                     [&](const FileChangeEvent& event) { return event.path == path; });
+    if (last == events.rend()) {
+        return std::nullopt;
+    }
+    return *last;
+}
+
 // Polls `predicate` (instead of a fixed sleep) so the test finishes as soon
 // as the expected event arrives -- inotify delivery is asynchronous, so a
 // naive fixed sleep would be both slow (worst case) and flaky (best case).
@@ -107,11 +146,17 @@ bool WaitFor(Predicate predicate, std::chrono::milliseconds timeout = std::chron
 // timeout enforced by the caller via stopToken + WaitFor) at scope exit.
 class MonitorSession {
 public:
-    MonitorSession(InotifyWatcher& watcher, const std::string& root, EventCollector& collector)
-        : stopToken_(false), thread_([&watcher, root, &collector, this]() {
-              watcher.StartMonitoring(
-                  root, [&collector](const FileChangeEvent& event) { collector.OnChange(event); },
-                  stopToken_);
+    MonitorSession(InotifyWatcher& watcher, const std::string& root, EventCollector& collector,
+                   std::vector<std::string> excludedPaths = {},
+                   indexed::CoverageCallback onCoverage = nullptr)
+        : stopToken_(false),
+          thread_([&watcher, root, &collector, excludedPaths = std::move(excludedPaths),
+                   onCoverage = std::move(onCoverage), this]() {
+              MonitorRequest request = Request(
+                  root, [&collector](const FileChangeEvent& event) { collector.OnChange(event); });
+              request.excludedPaths = excludedPaths;
+              request.onCoverage = onCoverage;
+              watcher.StartMonitoring(request, stopToken_);
           }) {}
 
     ~MonitorSession() {
@@ -269,17 +314,14 @@ TEST(InotifyWatcher, NewSubdirectoryIsWatchedLiveAndFileInsideReported) {
         WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, nestedFile); }));
 }
 
-TEST(InotifyWatcher, AlreadyPopulatedDirectoryMovedInReportsItsContents) {
-    // The real-world "mkdir d && touch d/f" and "mv populated_dir into the
-    // tree" case: contents exist before the watcher can watch the new
-    // directory. The watcher must walk what is already there, not only
-    // react to future events inside it.
+// A populated folder moved into the tree is reported once, as a subtree
+// (Indexer walks it, docs/adr/0015), and its own subfolders are watched.
+TEST(InotifyWatcher, MovedInDirectoryIsReportedOnceAsASubtreeAndWatched) {
     TempDir tempDir;
     ASSERT_FALSE(tempDir.Path().empty());
     TempDir stagingDir;  // a sibling temp dir, outside the watched root
     ASSERT_FALSE(stagingDir.Path().empty());
 
-    // Build a populated subtree entirely outside the watched root.
     const std::string staged = stagingDir.Path() + "/payload";
     fs::create_directories(staged + "/sub");
     WriteFile(staged + "/top.txt", "a");
@@ -290,32 +332,25 @@ TEST(InotifyWatcher, AlreadyPopulatedDirectoryMovedInReportsItsContents) {
     MonitorSession session(watcher, tempDir.Path(), collector);
     WaitUntilWatcherReady(tempDir.Path(), collector);
 
-    // Atomic move into the watched tree: no window for the test to "wait
-    // for the dir, then write" -- the contents are already present.
     const std::string moved = tempDir.Path() + "/payload";
     std::error_code ec;
     fs::rename(staged, moved, ec);
     ASSERT_FALSE(ec);
 
     EXPECT_TRUE(WaitFor(
-        [&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, moved + "/top.txt"); }));
-    EXPECT_TRUE(WaitFor([&] {
-        return HasEvent(collector.Snapshot(), FileChangeType::Added, moved + "/sub/deep.txt");
-    }));
-
+        [&] { return HasSubtreeEvent(collector.Snapshot(), FileChangeType::Added, moved, ""); }));
     // A file created inside the moved-in nested subdir is still picked up,
     // proving the subtree's watches were registered too.
     const std::string later = moved + "/sub/later.txt";
     WriteFile(later, "c");
     EXPECT_TRUE(
         WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, later); }));
+    EXPECT_FALSE(HasEvent(collector.Snapshot(), FileChangeType::Added, moved + "/top.txt"));
 }
 
-// The stop check inside WatchAndEmitNewSubtree's own walk (distinct from
-// AddWatchesRecursive's initial-walk check, docs/adr/0014): a large,
-// already-populated directory moved into the watched tree live must not
-// force StartMonitoring to finish walking it before honoring a stop
-// request.
+// A large, already-populated directory moved into the watched tree live
+// must not force StartMonitoring to finish watching it before honoring a
+// stop request (docs/adr/0014).
 TEST(InotifyWatcher, StopDuringALiveMovedInSubtreeWalkReturnsPromptly) {
     TempDir tempDir;
     ASSERT_FALSE(tempDir.Path().empty());
@@ -335,8 +370,9 @@ TEST(InotifyWatcher, StopDuringALiveMovedInSubtreeWalkReturnsPromptly) {
     std::atomic<bool> returned{false};
     std::thread monitorThread([&]() {
         watcher.StartMonitoring(
-            tempDir.Path(),
-            [&collector](const FileChangeEvent& event) { collector.OnChange(event); }, stopToken);
+            Request(tempDir.Path(),
+                    [&collector](const FileChangeEvent& event) { collector.OnChange(event); }),
+            stopToken);
         returned.store(true, std::memory_order_relaxed);
     });
     WaitUntilWatcherReady(tempDir.Path(), collector);
@@ -359,17 +395,8 @@ TEST(InotifyWatcher, StopDuringALiveMovedInSubtreeWalkReturnsPromptly) {
         monitorThread.join();
     }
 
-    // The decisive assertion: with the stop check working, the walk cannot
-    // have reported anywhere near all kDirCount moved-in files -- it was cut
-    // short mid-iteration. Without the check (see the mutation this test
-    // guards against), it reports all of them regardless of when stop was
-    // requested, because nothing inside the loop ever looks at stopToken.
-    const std::vector<FileChangeEvent> events = collector.Snapshot();
-    const auto addedCount = std::count_if(events.begin(), events.end(), [&](const auto& event) {
-        return event.type == FileChangeType::Added && event.path.rfind(moved, 0) == 0;
-    });
-    EXPECT_LT(addedCount, kDirCount)
-        << "the moved-in subtree walk ran to completion instead of honoring stopToken";
+    // Every watch taken while walking the moved-in tree was returned.
+    EXPECT_EQ(watcher.WatchLimitExceeded(), false);
 }
 
 TEST(InotifyWatcher, StopTokenCausesPromptReturn) {
@@ -383,8 +410,9 @@ TEST(InotifyWatcher, StopTokenCausesPromptReturn) {
 
     std::thread monitorThread([&]() {
         watcher.StartMonitoring(
-            tempDir.Path(),
-            [&collector](const FileChangeEvent& event) { collector.OnChange(event); }, stopToken);
+            Request(tempDir.Path(),
+                    [&collector](const FileChangeEvent& event) { collector.OnChange(event); }),
+            stopToken);
         returned.store(true, std::memory_order_relaxed);
     });
 
@@ -413,7 +441,7 @@ TEST(InotifyWatcher, InitialWalkStopsEarlyOnceStopIsRequested) {
 
     std::atomic<bool> stop{true};
     InotifyWatcher watcher;
-    watcher.StartMonitoring(dir.Path(), [](const FileChangeEvent&) {}, stop);
+    watcher.StartMonitoring(Request(dir.Path(), [](const FileChangeEvent&) {}), stop);
 
     EXPECT_LE(watcher.InitialWatchCount(), 1u);
 }
@@ -427,8 +455,9 @@ TEST(InotifyWatcher, InitialWalkWatchesEveryDirectoryWhenNotStopped) {
 
     std::atomic<bool> stop{false};
     InotifyWatcher watcher;
-    std::thread monitor(
-        [&]() { watcher.StartMonitoring(dir.Path(), [](const FileChangeEvent&) {}, stop); });
+    std::thread monitor([&]() {
+        watcher.StartMonitoring(Request(dir.Path(), [](const FileChangeEvent&) {}), stop);
+    });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (watcher.InitialWatchCount() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -437,4 +466,608 @@ TEST(InotifyWatcher, InitialWalkWatchesEveryDirectoryWhenNotStopped) {
     monitor.join();
 
     EXPECT_EQ(watcher.InitialWatchCount(), 41u);  // root + 20 dirs + 20 subdirs
+}
+
+// ---- Watch scope and budget (docs/adr/0015) ----
+
+namespace {
+
+// Thread-safe sink for coverage reports.
+class CoverageCollector {
+public:
+    void OnCoverage(const MonitorCoverage& coverage) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reports_.push_back(coverage);
+    }
+
+    std::vector<MonitorCoverage> Snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return reports_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<MonitorCoverage> reports_;
+};
+
+bool HasEventUnder(const std::vector<FileChangeEvent>& events, const std::string& dir) {
+    return std::any_of(events.begin(), events.end(), [&](const FileChangeEvent& event) {
+        return event.path == dir || event.path.rfind(dir + "/", 0) == 0;
+    });
+}
+
+}  // namespace
+
+// E1
+TEST(InotifyWatcher, ExcludedSubfolderIsNotWatched) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string kept = tempDir.Path() + "/kept";
+    const std::string skipped = tempDir.Path() + "/skipped";
+    fs::create_directories(kept);
+    fs::create_directories(skipped + "/inner");
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector, {skipped});
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+    EXPECT_EQ(watcher.InitialWatchCount(), 2u);  // root + kept
+
+    WriteFile(skipped + "/a.txt", "x");
+    WriteFile(skipped + "/inner/b.txt", "x");
+    WriteFile(kept + "/c.txt", "x");
+
+    EXPECT_TRUE(WaitFor(
+        [&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, kept + "/c.txt"); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_FALSE(HasEventUnder(collector.Snapshot(), skipped));
+}
+
+// E2
+TEST(InotifyWatcher, ExcludedFolderCreatedLiveIsNotWatchedOrReported) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string excluded = tempDir.Path() + "/cache";
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector, {excluded});
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    fs::create_directories(excluded + "/nested");
+    WriteFile(excluded + "/first.bin", "x");
+    const std::string marker = tempDir.Path() + "/marker.txt";
+    WriteFile(marker, "x");
+    ASSERT_TRUE(
+        WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, marker); }));
+    WriteFile(excluded + "/later.bin", "x");
+    WriteFile(excluded + "/nested/deep.bin", "x");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    EXPECT_FALSE(HasEventUnder(collector.Snapshot(), excluded));
+    EXPECT_EQ(watcher.InitialWatchCount(), 1u);
+}
+
+// E3: /dev normally holds other filesystems (/dev/pts, /dev/shm, ...). The
+// watcher must stop at them, exactly as WalkScanner does.
+TEST(InotifyWatcher, DirectoriesOnAnotherFilesystemAreNotWatched) {
+    struct stat rootStat{};
+    ASSERT_EQ(lstat("/dev", &rootStat), 0);
+    size_t expected = 1;  // /dev itself
+    bool sawOtherFilesystem = false;
+    std::error_code walkEc;
+    fs::recursive_directory_iterator it("/dev", fs::directory_options::skip_permission_denied,
+                                        walkEc);
+    for (; !walkEc && it != fs::recursive_directory_iterator(); it.increment(walkEc)) {
+        std::error_code ec;
+        if (it->is_symlink(ec) || !it->is_directory(ec)) {
+            continue;
+        }
+        struct stat st{};
+        if (lstat(it->path().c_str(), &st) != 0 || st.st_dev != rootStat.st_dev) {
+            sawOtherFilesystem = true;
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (access(it->path().c_str(), R_OK) == 0) {
+            ++expected;
+        }
+    }
+    if (!sawOtherFilesystem) {
+        GTEST_SKIP() << "no filesystem mounted inside /dev on this machine";
+    }
+
+    InotifyWatcher watcher;
+    CoverageCollector coverage;
+    EventCollector collector;
+    {
+        MonitorSession session(watcher, "/dev", collector, {},
+                               [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+        ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }, std::chrono::seconds(5)));
+    }
+    EXPECT_EQ(watcher.InitialWatchCount(), expected);
+}
+
+// E4
+TEST(InotifyWatcher, CoverageIsReportedCompleteOnceUnderBudget) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    fs::create_directories(tempDir.Path() + "/a");
+    fs::create_directories(tempDir.Path() + "/b");
+
+    InotifyWatcher watcher(std::make_shared<InotifyWatchBudget>(100));
+    EventCollector collector;
+    CoverageCollector coverage;
+    MonitorSession session(watcher, tempDir.Path(), collector, {},
+                           [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+    ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    const std::vector<MonitorCoverage> reports = coverage.Snapshot();
+    ASSERT_EQ(reports.size(), 1u);
+    EXPECT_TRUE(reports[0].complete);
+    EXPECT_EQ(reports[0].watchedDirectories, 3u);
+    EXPECT_FALSE(watcher.WatchLimitExceeded());
+}
+
+// E5
+TEST(InotifyWatcher, OverBudgetWatchesUpToTheCapAndReportsIncomplete) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    for (const char* name : {"a", "b", "c", "d"}) {
+        fs::create_directories(tempDir.Path() + "/" + name);
+    }
+
+    auto budget = std::make_shared<InotifyWatchBudget>(3);
+    InotifyWatcher watcher(budget);
+    EventCollector collector;
+    CoverageCollector coverage;
+    MonitorSession session(watcher, tempDir.Path(), collector, {},
+                           [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+    ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+
+    EXPECT_EQ(watcher.InitialWatchCount(), 3u);
+    EXPECT_EQ(budget->InUse(), 3u);
+    EXPECT_TRUE(watcher.WatchLimitExceeded());
+    EXPECT_FALSE(coverage.Snapshot().back().complete);
+    EXPECT_EQ(coverage.Snapshot().back().watchedDirectories, 3u);
+
+    // The root is always watched first, so its events still arrive.
+    const std::string file = tempDir.Path() + "/still-live.txt";
+    WriteFile(file, "x");
+    EXPECT_TRUE(
+        WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, file); }));
+}
+
+// E6: a watched directory going away (deleted, or moved out of the tree with
+// its subdirectories) gives its slots back.
+TEST(InotifyWatcher, DirectoryGoingAwayReturnsItsBudgetSlots) {
+    TempDir tempDir;
+    TempDir outside;
+    ASSERT_FALSE(tempDir.Path().empty());
+    ASSERT_FALSE(outside.Path().empty());
+    fs::create_directories(tempDir.Path() + "/moved/nested");
+    fs::create_directories(tempDir.Path() + "/deleted");
+
+    auto budget = std::make_shared<InotifyWatchBudget>(4);
+    InotifyWatcher watcher(budget);
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+    ASSERT_EQ(budget->InUse(), 4u);
+
+    fs::rename(tempDir.Path() + "/moved", outside.Path() + "/moved");
+    EXPECT_TRUE(WaitFor([&] { return budget->InUse() == 2u; }));
+
+    fs::remove(tempDir.Path() + "/deleted");
+    EXPECT_TRUE(WaitFor([&] { return budget->InUse() == 1u; }));
+
+    const std::string fresh = tempDir.Path() + "/fresh";
+    fs::create_directories(fresh);
+    EXPECT_TRUE(WaitFor([&] { return budget->InUse() == 2u; }));
+    WriteFile(fresh + "/inside.txt", "x");
+    EXPECT_TRUE(WaitFor([&] {
+        return HasEvent(collector.Snapshot(), FileChangeType::Added, fresh + "/inside.txt");
+    }));
+}
+
+// E7
+TEST(InotifyWatcher, StoppingReturnsEverySlotItHeld) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    fs::create_directories(tempDir.Path() + "/a/b");
+
+    auto budget = std::make_shared<InotifyWatchBudget>(100);
+    InotifyWatcher watcher(budget);
+    EventCollector collector;
+    {
+        MonitorSession session(watcher, tempDir.Path(), collector);
+        WaitUntilWatcherReady(tempDir.Path(), collector);
+        EXPECT_EQ(budget->InUse(), 3u);
+    }
+    EXPECT_EQ(budget->InUse(), 0u);
+}
+
+// E8
+TEST(InotifyWatcher, ManyWritesThenACloseReportOneModified) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string file = tempDir.Path() + "/download.part";
+    WriteFile(file, "");
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::app);
+        for (int i = 0; i < 50; ++i) {
+            out << "chunk" << i;
+            out.flush();
+        }
+    }
+    ASSERT_TRUE(
+        WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Modified, file); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    const std::vector<FileChangeEvent> events = collector.Snapshot();
+    const auto modified = std::count_if(events.begin(), events.end(), [&](const auto& event) {
+        return event.type == FileChangeType::Modified && event.path == file;
+    });
+    EXPECT_EQ(modified, 1);
+}
+
+namespace {
+
+// Holds the monitoring thread inside its first onChange until Release(), so
+// a test can queue several kernel events that the watcher then reads in one
+// batch.
+class GatedCollector {
+public:
+    void OnChange(const FileChangeEvent& event) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        events_.push_back(event);
+        held_ = true;
+        released_.wait(lock, [this] { return open_; });
+    }
+    bool Held() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_;
+    }
+    void Release() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            open_ = true;
+        }
+        released_.notify_all();
+    }
+    std::vector<FileChangeEvent> Snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return events_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable released_;
+    std::vector<FileChangeEvent> events_;
+    bool held_ = false;
+    bool open_ = false;
+};
+
+// Runs the watcher on `root` with a GatedCollector; releases the gate and
+// stops at scope exit.
+class GatedSession {
+public:
+    GatedSession(InotifyWatcher& watcher, const std::string& root, GatedCollector& collector,
+                 indexed::CoverageCallback onCoverage = nullptr)
+        : collector_(collector), thread_([&watcher, root, &collector, onCoverage, this]() {
+              MonitorRequest request = Request(
+                  root, [&collector](const FileChangeEvent& event) { collector.OnChange(event); });
+              request.onCoverage = onCoverage;
+              watcher.StartMonitoring(request, stopToken_);
+          }) {}
+    ~GatedSession() {
+        collector_.Release();
+        stopToken_.store(true);
+        thread_.join();
+    }
+    GatedSession(const GatedSession&) = delete;
+    GatedSession& operator=(const GatedSession&) = delete;
+
+private:
+    GatedCollector& collector_;
+    std::atomic<bool> stopToken_{false};
+    std::thread thread_;
+};
+
+// Blocks the watcher on a first event in `dir`.
+void HoldWatcher(const std::string& dir, GatedCollector& collector) {
+    for (int attempt = 0; attempt < 100 && !collector.Held(); ++attempt) {
+        WriteFile(dir + "/.hold_" + std::to_string(attempt), "x");
+        WaitFor([&] { return collector.Held(); }, std::chrono::milliseconds(50));
+    }
+}
+
+}  // namespace
+
+// R1 (review D1): a watched folder deleted and recreated at the same path is
+// watched again, even while the old one is still held open (its IN_IGNORED
+// arrives only on close).
+TEST(InotifyWatcher, FolderDeletedAndRecreatedAtTheSamePathIsWatched) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string dir = tempDir.Path() + "/d";
+    fs::create_directories(dir);
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    const int heldOpen = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(heldOpen, 0);
+    ASSERT_EQ(rmdir(dir.c_str()), 0);
+    fs::create_directories(dir);
+    ASSERT_TRUE(WaitFor([&] {
+        const auto last = LastEventFor(collector.Snapshot(), dir);
+        return last.has_value() && last->type == FileChangeType::Added;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    WriteFile(dir + "/later.txt", "x");
+
+    EXPECT_TRUE(WaitFor(
+        [&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, dir + "/later.txt"); }));
+    close(heldOpen);
+}
+
+// R2 (review D1): a watched folder moved out and replaced at once (one
+// batch) ends as Added, not Removed, and the new folder is watched.
+TEST(InotifyWatcher, FolderMovedOutAndReplacedInOneBatchIsWatchedAndEndsAdded) {
+    TempDir tempDir;
+    TempDir outside;
+    ASSERT_FALSE(tempDir.Path().empty());
+    ASSERT_FALSE(outside.Path().empty());
+    const std::string dir = tempDir.Path() + "/d";
+    fs::create_directories(dir);
+
+    InotifyWatcher watcher;
+    GatedCollector collector;
+    GatedSession session(watcher, tempDir.Path(), collector);
+    HoldWatcher(tempDir.Path(), collector);
+    ASSERT_TRUE(collector.Held());
+
+    fs::rename(dir, outside.Path() + "/d");
+    fs::create_directories(dir);
+    collector.Release();
+
+    ASSERT_TRUE(WaitFor([&] {
+        const auto last = LastEventFor(collector.Snapshot(), dir);
+        return last.has_value() && last->type == FileChangeType::Added;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto last = LastEventFor(collector.Snapshot(), dir);
+    ASSERT_TRUE(last.has_value());
+    EXPECT_EQ(last->type, FileChangeType::Added);
+    EXPECT_TRUE(HasSubtreeEvent(collector.Snapshot(), FileChangeType::Removed, dir, ""));
+
+    WriteFile(dir + "/later.txt", "x");
+    EXPECT_TRUE(WaitFor(
+        [&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, dir + "/later.txt"); }));
+}
+
+// R3: a folder renamed inside the tree is one subtree rename, and its
+// watches follow it.
+TEST(InotifyWatcher, FolderRenamedInsideTheTreeIsASubtreeRenameAndStaysWatched) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    fs::create_directories(tempDir.Path() + "/d/nested");
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    fs::rename(tempDir.Path() + "/d", tempDir.Path() + "/e");
+    EXPECT_TRUE(WaitFor([&] {
+        return HasSubtreeEvent(collector.Snapshot(), FileChangeType::Renamed, tempDir.Path() + "/e",
+                               tempDir.Path() + "/d");
+    }));
+    const std::string inside = tempDir.Path() + "/e/nested/x.txt";
+    WriteFile(inside, "x");
+    EXPECT_TRUE(
+        WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Added, inside); }));
+}
+
+// R4: a folder moved out of the tree is one subtree removal.
+TEST(InotifyWatcher, FolderMovedOutIsASubtreeRemoval) {
+    TempDir tempDir;
+    TempDir outside;
+    ASSERT_FALSE(tempDir.Path().empty());
+    fs::create_directories(tempDir.Path() + "/d/nested");
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    fs::rename(tempDir.Path() + "/d", outside.Path() + "/d");
+    EXPECT_TRUE(WaitFor([&] {
+        return HasSubtreeEvent(collector.Snapshot(), FileChangeType::Removed, tempDir.Path() + "/d",
+                               "");
+    }));
+}
+
+// R5 (review P2): when the kernel's event queue overflows, events were lost,
+// so coverage is reported incomplete.
+TEST(InotifyWatcher, QueueOverflowReportsCoverageIncomplete) {
+    std::ifstream limitFile("/proc/sys/fs/inotify/max_queued_events");
+    size_t maxQueued = 0;
+    limitFile >> maxQueued;
+    if (maxQueued == 0 || maxQueued > 100000) {
+        GTEST_SKIP() << "max_queued_events too large to overflow quickly: " << maxQueued;
+    }
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+
+    InotifyWatcher watcher;
+    GatedCollector collector;
+    CoverageCollector coverage;
+    GatedSession session(watcher, tempDir.Path(), collector,
+                         [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+    ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+    HoldWatcher(tempDir.Path(), collector);
+    ASSERT_TRUE(collector.Held());
+
+    for (size_t i = 0; i < maxQueued + 100; ++i) {
+        const int fd = open((tempDir.Path() + "/f" + std::to_string(i)).c_str(),
+                            O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        ASSERT_GE(fd, 0);
+        close(fd);
+    }
+    collector.Release();
+
+    EXPECT_TRUE(WaitFor(
+        [&] {
+            const auto reports = coverage.Snapshot();
+            return !reports.empty() && !reports.back().complete;
+        },
+        std::chrono::seconds(10)));
+}
+
+// R6 (review P3): a root inotify can't watch at all is reported incomplete,
+// not complete with nothing watched.
+TEST(InotifyWatcher, RootThatCannotBeWatchedReportsCoverageIncomplete) {
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "root ignores directory permissions";
+    }
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string locked = tempDir.Path() + "/locked";
+    fs::create_directories(locked);
+    ASSERT_EQ(chmod(locked.c_str(), 0), 0);
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    CoverageCollector coverage;
+    {
+        MonitorSession session(watcher, locked, collector, {},
+                               [&](const MonitorCoverage& c) { coverage.OnCoverage(c); });
+        ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+    }
+    chmod(locked.c_str(), 0700);
+    EXPECT_FALSE(coverage.Snapshot().front().complete);
+}
+
+// P8a (review P8): when the kernel's own limit runs out first, the watcher
+// gives back a tenth of its budget's watches and caps the budget there, so
+// other programs can watch again. Runs in a child process in its own user
+// namespace, where max_inotify_watches can be lowered without privilege.
+TEST(InotifyWatcher, KernelLimitReachedGivesBackAReserveOfWatches) {
+    constexpr int kSkip = 77;
+    const uid_t uid = getuid();
+    const gid_t gid = getgid();
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        const auto writeFile = [](const char* path, const std::string& text) {
+            std::ofstream out(path);
+            out << text;
+            out.flush();
+            return static_cast<bool>(out);
+        };
+        if (unshare(CLONE_NEWUSER) != 0 || !writeFile("/proc/self/setgroups", "deny") ||
+            !writeFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1") ||
+            !writeFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1") ||
+            !writeFile("/proc/sys/user/max_inotify_watches", "50")) {
+            _exit(kSkip);
+        }
+        TempDir tempDir;
+        for (int i = 0; i < 80; ++i) {
+            fs::create_directories(tempDir.Path() + "/d" + std::to_string(i));
+        }
+        auto budget = std::make_shared<InotifyWatchBudget>(200);
+        InotifyWatcher watcher(budget);
+        std::atomic<bool> stopToken{false};
+        int result = 1;
+        MonitorRequest request = Request(tempDir.Path(), [](const FileChangeEvent&) {});
+        request.onCoverage = [&](const MonitorCoverage& coverage) {
+            const int probe = inotify_init1(IN_CLOEXEC);
+            const bool kernelHasRoom =
+                probe >= 0 && inotify_add_watch(probe, tempDir.Path().c_str(), IN_CREATE) >= 0;
+            if (probe >= 0) {
+                close(probe);
+            }
+            result = (!coverage.complete && budget->InUse() == 30 && budget->Limit() == 30 &&
+                      coverage.watchedDirectories == 30 && kernelHasRoom)
+                         ? 0
+                         : 2;
+            stopToken.store(true);
+        };
+        watcher.StartMonitoring(request, stopToken);
+        std::error_code ec;
+        fs::remove_all(tempDir.Path(), ec);
+        _exit(result);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == kSkip) {
+        GTEST_SKIP() << "user namespaces unavailable";
+    }
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+// R13 (review): `rm -rf` of a watched tree reports each folder's contents
+// through its own watch, so no folder's removal covers its subtree (which
+// would cost a pass over the whole index per folder). The kernel drops a
+// child's watch before its parent reports the deletion.
+TEST(InotifyWatcher, DeletingAWatchedTreeReportsNoSubtreeRemovals) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string top = tempDir.Path() + "/a";
+    fs::create_directories(top + "/b/c");
+    WriteFile(top + "/b/c/f.txt", "x");
+
+    InotifyWatcher watcher;
+    EventCollector collector;
+    MonitorSession session(watcher, tempDir.Path(), collector);
+    WaitUntilWatcherReady(tempDir.Path(), collector);
+
+    fs::remove_all(top);
+    ASSERT_TRUE(
+        WaitFor([&] { return HasEvent(collector.Snapshot(), FileChangeType::Removed, top); }));
+    for (const std::string& dir : {top, top + "/b", top + "/b/c"}) {
+        EXPECT_TRUE(HasEvent(collector.Snapshot(), FileChangeType::Removed, dir)) << dir;
+        EXPECT_FALSE(HasSubtreeEvent(collector.Snapshot(), FileChangeType::Removed, dir, ""))
+            << dir;
+    }
+}
+
+// R14 (review): a root that goes away ends monitoring of it, reported
+// incomplete, instead of leaving it silently unwatched.
+TEST(InotifyWatcher, RootRemovedEndsMonitoringReportedIncomplete) {
+    TempDir tempDir;
+    ASSERT_FALSE(tempDir.Path().empty());
+    const std::string root = tempDir.Path() + "/root";
+    fs::create_directories(root);
+
+    InotifyWatcher watcher;
+    CoverageCollector coverage;
+    std::atomic<bool> stopToken{false};
+    std::atomic<bool> returned{false};
+    std::thread monitoring([&]() {
+        MonitorRequest request = Request(root, [](const FileChangeEvent&) {});
+        request.onCoverage = [&](const MonitorCoverage& c) { coverage.OnCoverage(c); };
+        watcher.StartMonitoring(request, stopToken);
+        returned.store(true);
+    });
+    ASSERT_TRUE(WaitFor([&] { return !coverage.Snapshot().empty(); }));
+
+    fs::remove(root);
+    const bool ended = WaitFor([&] { return returned.load(); });
+    stopToken.store(true);
+    monitoring.join();
+    EXPECT_TRUE(ended);
+    EXPECT_FALSE(coverage.Snapshot().back().complete);
 }

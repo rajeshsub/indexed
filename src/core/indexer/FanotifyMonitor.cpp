@@ -28,7 +28,8 @@ constexpr size_t kReadBufferSize = 4096;
 // Maps a fanotify event mask to the FileChangeType it represents, per
 // indexed-plan.md §7.2 and FanotifyMonitor's class-comment rename-correlation
 // tradeoff. Returns nullopt for masks this monitor doesn't surface as a
-// change (e.g. a lone FAN_ONDIR, or FAN_CLOSE_WRITE if ever requested).
+// change (e.g. a lone FAN_ONDIR). FAN_MODIFY is no longer requested but is
+// still understood, so an event from any mark carrying it classifies sanely.
 // Checked in a fixed priority order since a single event's mask is not
 // expected to carry more than one of these bits at once in practice.
 std::optional<FileChangeType> ClassifyMask(uint64_t mask) {
@@ -44,7 +45,7 @@ std::optional<FileChangeType> ClassifyMask(uint64_t mask) {
     if (mask & FAN_MOVED_TO) {
         return FileChangeType::Added;  // no rename correlation; see class comment
     }
-    if (mask & FAN_MODIFY) {
+    if (mask & (FAN_CLOSE_WRITE | FAN_MODIFY)) {
         return FileChangeType::Modified;
     }
     return std::nullopt;
@@ -205,11 +206,17 @@ std::optional<FileChangeEvent> FanotifyMonitor::ParseFanotifyEvent(
     FileChangeEvent event;
     event.type = *type;
     event.path = JoinPath(dirPath, handleAndName->name);
+    // A folder moved out or in arrives as this one event; its contents
+    // produce none, so it stands for the whole subtree (docs/adr/0015).
+    event.coversSubtree = (metadata->mask & FAN_ONDIR) != 0 &&
+                          (metadata->mask & (FAN_MOVED_FROM | FAN_MOVED_TO)) != 0;
     return event;
 }
 
-void FanotifyMonitor::StartMonitoring(const std::string& root, ChangeCallback onChange,
+void FanotifyMonitor::StartMonitoring(const MonitorRequest& request,
                                       const std::atomic<bool>& stopToken) {
+    const std::string& root = request.root;
+    const ChangeCallback& onChange = request.onChange;
     int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_DFID_NAME, O_RDONLY);
     if (fd < 0) {
         // Unavailable (no CAP_SYS_ADMIN, unsupported kernel, etc.) -- return
@@ -218,11 +225,14 @@ void FanotifyMonitor::StartMonitoring(const std::string& root, ChangeCallback on
         return;
     }
 
-    uint64_t mask =
-        FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_MODIFY | FAN_ONDIR;
-    if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, AT_FDCWD, root.c_str()) < 0) {
+    if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, kEventMask, AT_FDCWD, root.c_str()) <
+        0) {
         close(fd);
         return;
+    }
+    if (request.onCoverage) {
+        // One mark covers the whole filesystem: nothing can go unwatched.
+        request.onCoverage(MonitorCoverage{true, 0});
     }
 
     int mountFd = open(root.c_str(), O_RDONLY);
@@ -232,6 +242,7 @@ void FanotifyMonitor::StartMonitoring(const std::string& root, ChangeCallback on
     }
 
     std::vector<unsigned char> buffer(kReadBufferSize);
+    bool reportedEventsLost = false;
     while (!stopToken.load()) {
         struct pollfd pfd = {};
         pfd.fd = fd;
@@ -252,7 +263,14 @@ void FanotifyMonitor::StartMonitoring(const std::string& root, ChangeCallback on
         const auto* metadata = reinterpret_cast<const fanotify_event_metadata*>(buffer.data());
         ssize_t remaining = bytesRead;
         while (FAN_EVENT_OK(metadata, remaining)) {
-            if (metadata->vers == FANOTIFY_METADATA_VERSION) {
+            if ((metadata->mask & FAN_Q_OVERFLOW) != 0) {
+                // The kernel's queue filled up and dropped events: some
+                // changes are missed until the next rebuild (docs/adr/0015).
+                if (!reportedEventsLost && request.onCoverage) {
+                    request.onCoverage(MonitorCoverage{false, 0});
+                }
+                reportedEventsLost = true;
+            } else if (metadata->vers == FANOTIFY_METADATA_VERSION) {
                 std::optional<FileChangeEvent> event = ParseFanotifyEvent(metadata, mountFd);
                 if (event.has_value() && onChange) {
                     onChange(*event);

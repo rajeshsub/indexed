@@ -23,6 +23,14 @@ DisplayEntry MakeEntry(std::string name, std::string parentDir, std::string size
     return entry;
 }
 
+QStringList FullPaths(const ResultModel& model) {
+    QStringList paths;
+    for (int row = 0; row < model.rowCount(); ++row) {
+        paths.append(QString::fromStdString(model.FullPath(row)));
+    }
+    return paths;
+}
+
 }  // namespace
 
 class TestResultModel : public QObject {
@@ -39,6 +47,7 @@ private slots:
     void sort_sizeIsNumericNotLexical();
     void sort_dateIsNumericNotLexical();
     void sort_nameIsCaseInsensitiveLexical();
+    void sort_isATotalOrderWithFullPathTieBreak();
     void entryAt_tracksSourceIndexAfterSort();
     void flags_rowsAreDragEnabledSelectableEnabled();
     void flags_rowsAreNotEditable();
@@ -175,6 +184,36 @@ void TestResultModel::sort_nameIsCaseInsensitiveLexical() {
     model.sort(ResultModel::kName, Qt::AscendingOrder);
     QCOMPARE(model.EntryAt(0).name, std::string("Apple.txt"));
     QCOMPARE(model.EntryAt(1).name, std::string("banana.txt"));
+}
+
+// H1: live monitoring re-sorts the same rows on every refresh, so equal
+// keys must not reshuffle. Rows equal on the sort key come out in full-path
+// order (parentDir, then name) in both directions, and sorting again gives
+// the identical order. The input order is neither path order nor its
+// reverse, so neither an unstable sort nor a merely stable one passes.
+void TestResultModel::sort_isATotalOrderWithFullPathTieBreak() {
+    std::vector<DisplayEntry> entries;
+    entries.push_back(MakeEntry("b.txt", "/z", "10 B", "", 10, 1, 0));
+    entries.push_back(MakeEntry("a.txt", "/z", "10 B", "", 10, 2, 1));
+    entries.push_back(MakeEntry("c.txt", "/a", "10 B", "", 10, 3, 2));
+    entries.push_back(MakeEntry("small.txt", "/m", "5 B", "", 5, 4, 3));
+    entries.push_back(MakeEntry("a.txt", "/a", "10 B", "", 10, 5, 4));
+
+    ResultModel model;
+    model.SetEntries(entries);
+    model.sort(ResultModel::kSize, Qt::AscendingOrder);
+    const QStringList ascending{"/m/small.txt", "/a/a.txt", "/a/c.txt", "/z/a.txt", "/z/b.txt"};
+    QCOMPARE(FullPaths(model), ascending);
+
+    model.sort(ResultModel::kSize, Qt::AscendingOrder);
+    QCOMPARE(FullPaths(model), ascending);
+
+    // Descending reverses the key only; ties stay in ascending path order.
+    std::vector<DisplayEntry> descending = entries;
+    ResultModel::SortEntries(descending, ResultModel::kSize, Qt::DescendingOrder);
+    model.SetEntries(descending);
+    QCOMPARE(FullPaths(model),
+             (QStringList{"/a/a.txt", "/a/c.txt", "/z/a.txt", "/z/b.txt", "/m/small.txt"}));
 }
 
 void TestResultModel::entryAt_tracksSourceIndexAfterSort() {

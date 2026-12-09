@@ -4,26 +4,68 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 
 namespace indexed {
 
 namespace {
 
-// Case-insensitive lexical comparison for Name/Path columns. Bytewise
-// tolower is sufficient here: DisplayEntry::name/parentDir come from
-// filesystem paths, which are treated as opaque byte strings elsewhere in
-// this codebase (see IndexPool), so a locale-aware collation isn't
-// warranted -- and would make sort order depend on the runtime locale.
-bool LessCaseInsensitive(const std::string& a, const std::string& b) {
+// Case-insensitive lexical three-way comparison for Name/Path columns
+// (negative, zero or positive, like strcmp). Bytewise tolower is sufficient
+// here: DisplayEntry::name/parentDir come from filesystem paths, which are
+// treated as opaque byte strings elsewhere in this codebase (see IndexPool),
+// so a locale-aware collation isn't warranted -- and would make sort order
+// depend on the runtime locale.
+int CompareCaseInsensitive(const std::string& a, const std::string& b) {
     const size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; ++i) {
         const unsigned char ca = static_cast<unsigned char>(std::tolower(a[i]));
         const unsigned char cb = static_cast<unsigned char>(std::tolower(b[i]));
         if (ca != cb) {
-            return ca < cb;
+            return ca < cb ? -1 : 1;
         }
     }
-    return a.size() < b.size();
+    if (a.size() == b.size()) {
+        return 0;
+    }
+    return a.size() < b.size() ? -1 : 1;
+}
+
+int CompareNumbers(uint64_t a, uint64_t b) {
+    if (a == b) {
+        return 0;
+    }
+    return a < b ? -1 : 1;
+}
+
+// Three-way comparison of two rows on `column`'s sort key.
+int CompareOnColumn(const DisplayEntry& a, const DisplayEntry& b, int column) {
+    switch (column) {
+        case ResultModel::kName:
+            return CompareCaseInsensitive(a.name, b.name);
+        case ResultModel::kPath:
+            return CompareCaseInsensitive(a.parentDir, b.parentDir);
+        case ResultModel::kSize:
+            return CompareNumbers(a.sizeBytes, b.sizeBytes);
+        case ResultModel::kDateModified:
+            return CompareNumbers(a.lastModifiedNs, b.lastModifiedNs);
+        default:
+            return 0;
+    }
+}
+
+// The tie-break that makes every sort a total order: full path, as
+// parentDir then name, bytewise (std::string compares as unsigned char).
+bool FullPathLess(const DisplayEntry& a, const DisplayEntry& b) {
+    if (a.parentDir != b.parentDir) {
+        return a.parentDir < b.parentDir;
+    }
+    return a.name < b.name;
+}
+
+bool SameRow(const DisplayEntry& a, const DisplayEntry& b) {
+    return a.sizeBytes == b.sizeBytes && a.lastModifiedNs == b.lastModifiedNs && a.name == b.name &&
+           a.parentDir == b.parentDir;
 }
 
 }  // namespace
@@ -115,41 +157,27 @@ QVariant ResultModel::headerData(int section, Qt::Orientation orientation, int r
 
 void ResultModel::sort(int column, Qt::SortOrder order) {
     beginResetModel();
-
-    const bool ascending = (order == Qt::AscendingOrder);
-    switch (column) {
-        case kName:
-            std::sort(entries_.begin(), entries_.end(),
-                      [ascending](const DisplayEntry& a, const DisplayEntry& b) {
-                          return ascending ? LessCaseInsensitive(a.name, b.name)
-                                           : LessCaseInsensitive(b.name, a.name);
-                      });
-            break;
-        case kPath:
-            std::sort(entries_.begin(), entries_.end(),
-                      [ascending](const DisplayEntry& a, const DisplayEntry& b) {
-                          return ascending ? LessCaseInsensitive(a.parentDir, b.parentDir)
-                                           : LessCaseInsensitive(b.parentDir, a.parentDir);
-                      });
-            break;
-        case kSize:
-            std::sort(entries_.begin(), entries_.end(),
-                      [ascending](const DisplayEntry& a, const DisplayEntry& b) {
-                          return ascending ? a.sizeBytes < b.sizeBytes : b.sizeBytes < a.sizeBytes;
-                      });
-            break;
-        case kDateModified:
-            std::sort(entries_.begin(), entries_.end(),
-                      [ascending](const DisplayEntry& a, const DisplayEntry& b) {
-                          return ascending ? a.lastModifiedNs < b.lastModifiedNs
-                                           : b.lastModifiedNs < a.lastModifiedNs;
-                      });
-            break;
-        default:
-            break;
-    }
-
+    SortEntries(entries_, column, order);
     endResetModel();
+}
+
+void ResultModel::SortEntries(std::vector<DisplayEntry>& entries, int column, Qt::SortOrder order) {
+    if (column < 0 || column >= kColumnCount) {
+        return;
+    }
+    const bool ascending = (order == Qt::AscendingOrder);
+    std::sort(entries.begin(), entries.end(),
+              [column, ascending](const DisplayEntry& a, const DisplayEntry& b) {
+                  const int byKey = CompareOnColumn(a, b, column);
+                  if (byKey != 0) {
+                      return ascending ? byKey < 0 : byKey > 0;
+                  }
+                  return FullPathLess(a, b);
+              });
+}
+
+bool ResultModel::HasSameRows(const std::vector<DisplayEntry>& entries) const {
+    return std::equal(entries_.begin(), entries_.end(), entries.begin(), entries.end(), SameRow);
 }
 
 void ResultModel::SetEntries(std::vector<DisplayEntry> entries) {

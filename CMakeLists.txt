@@ -32,6 +32,9 @@ FetchContent_Declare(
     absl
     GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
     GIT_TAG        20240722.0
+    # Our own code includes abseil headers (storage/IndexPool.h); SYSTEM keeps
+    # them out of our -Wpedantic -Werror, which they don't satisfy.
+    SYSTEM
 )
 set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(absl)

@@ -3,8 +3,11 @@
 #include "indexer/IFileSystemScanner.h"
 #include "storage/IndexPool.h"
 #include "storage/IndexStore.h"
+#include <atomic>
+#include <chrono>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
 
 using indexed::FileEntry;
@@ -124,16 +127,32 @@ TEST(IndexStore, ApplyRenameMarksOldDeletedAndAddsNew) {
     EXPECT_FALSE(store.GetPool().IsDeleted(*newEntry));
 }
 
-TEST(IndexStore, ApplyRenameOfUnknownOldPathStillAddsNewEntry) {
+// A rename the store can't carry over (old path not live) changes nothing
+// and says so, so the caller stats the new path instead of inventing an
+// entry with no size or dates (gaps.md #17).
+TEST(IndexStore, ApplyRenameOfUnknownOldPathAddsNothingAndReturnsFalse) {
     IndexStore store;
     store.BeginWrite();
     store.EndWrite();
 
-    store.ApplyRename("/home/user/missing.txt", "/home/user/new.txt");
+    EXPECT_FALSE(store.ApplyRename("/home/user/missing.txt", "/home/user/new.txt"));
+    EXPECT_FALSE(store.GetPool().FindByPath("/home/user/new.txt").has_value());
+}
 
-    auto newEntry = store.GetPool().FindByPath("/home/user/new.txt");
-    ASSERT_TRUE(newEntry.has_value());
-    EXPECT_FALSE(store.GetPool().IsDeleted(*newEntry));
+// gaps.md #17: a rename keeps the entry's size, dates and attributes.
+TEST(IndexStore, ApplyRenameKeepsSizeDatesAndAttributes) {
+    IndexStore store;
+    store.ApplyAdd(MakeEntry("old.txt", "/home/user/old.txt", 4096, 77, 4));
+
+    EXPECT_TRUE(store.ApplyRename("/home/user/old.txt", "/home/user/docs/new.txt"));
+
+    const auto found = store.GetPool().FindByPath("/home/user/docs/new.txt");
+    ASSERT_TRUE(found.has_value());
+    const auto entry = store.GetPool().GetEntry(*found);
+    EXPECT_EQ(entry.name, "new.txt");
+    EXPECT_EQ(entry.size, 4096u);
+    EXPECT_EQ(entry.lastModified, 77u);
+    EXPECT_EQ(entry.attributes, 4u);
 }
 
 TEST(IndexStore, RemoveEntriesUnderPathMatchesOnlyTrueDescendants) {
@@ -278,4 +297,49 @@ TEST(IndexStore, SearchMutexSupportsSharedAndExclusiveLocking) {
         std::unique_lock<std::shared_mutex> lock(store.GetSearchMutex());
         EXPECT_TRUE(lock.owns_lock());
     }
+}
+
+// W1 (gaps.md #17): adding a path that is already live replaces it, so a
+// watcher reporting the same new file twice can't leave a duplicate row.
+TEST(IndexStore, ApplyAddOfALivePathReplacesIt) {
+    IndexStore store;
+    store.ApplyAdd(MakeEntry("a.txt", "/d/a.txt", 10));
+    store.ApplyAdd(MakeEntry("a.txt", "/d/a.txt", 20));
+
+    const indexed::IndexPool& pool = store.GetPool();
+    size_t live = 0;
+    uint64_t size = 0;
+    for (size_t i = 0; i < pool.Count(); ++i) {
+        if (!pool.IsDeleted(i)) {
+            ++live;
+            size = pool.GetEntry(i).size;
+        }
+    }
+    EXPECT_EQ(live, 1u);
+    EXPECT_EQ(size, 20u);
+}
+
+// R18 (review): staging a rebuild never waits on searches holding the
+// search lock (and so never makes them wait).
+TEST(IndexStore, StagingARebuildDoesNotTakeTheSearchLock) {
+    IndexStore store;
+    store.ApplyAdd(MakeEntry("live.txt", "/d/live.txt"));
+    std::atomic<bool> staged{false};
+    {
+        std::shared_lock<std::shared_mutex> searching(store.GetSearchMutex());
+        std::thread rebuild([&]() {
+            store.BeginWrite();
+            store.AddEntry(MakeEntry("new.txt", "/d/new.txt"));
+            staged.store(true);
+        });
+        for (int i = 0; i < 200 && !staged.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(staged.load());
+        searching.unlock();
+        rebuild.join();
+    }
+    store.EndWrite();
+    EXPECT_TRUE(store.GetPool().FindByPath("/d/new.txt").has_value());
+    EXPECT_FALSE(store.GetPool().FindByPath("/d/live.txt").has_value());
 }

@@ -65,6 +65,13 @@ public:
     // and restarted (docs/adr/0014).
     void StartIndexing(bool force);
 
+    // The Automatic Reindex while the app keeps running (docs/adr/0015):
+    // when not elevated and the index is at least ReindexIntervalHours old
+    // at `nowNs`, asks IndexService for a background rebuild (search stays
+    // enabled). Called every few minutes by a timer; public so tests can
+    // pass a clock.
+    void RunReindexCheck(uint64_t nowNs);
+
 private:
     void BuildMenus();
     void WireSearch();
@@ -151,13 +158,23 @@ private:
     uint64_t lastEntryCount_ = 0;
     bool indexBusy_ = false;
     bool hasIndex_ = false;
+    // When the index on screen was built (wall clock), for RunReindexCheck.
+    uint64_t indexBuiltAtNs_ = 0;
+    // A background rebuild was requested and hasn't landed yet: no second
+    // one is queued, and its scan progress stays off the status bar.
+    bool backgroundRebuildPending_ = false;
+    QTimer* reindexTimer_ = nullptr;
+    // Live monitoring coverage, from the latest WatchingForChanges status.
+    bool liveCoverageComplete_ = true;
+    uint64_t watchedDirectories_ = 0;
     // Set when a Settings change or rebuild is signalled to the helper, which
     // may exit without applying it (see OnHelperFinished).
     bool helperMayHaveMissedRequest_ = false;
-    // Set by RefreshVisibleResults so the next ResultsReady preserves the
-    // user's selection/current row/focus across the model reset; cleared on
-    // every ResultsReady so a subsequent user search resets normally.
-    bool preserveSelectionOnNextResults_ = false;
+    // The query a pending RefreshVisibleResults re-ran, so its ResultsReady
+    // keeps the user's selection, current row, focus and scroll position
+    // across the model reset. Results for any other query (the user typed a
+    // new search meanwhile) reset normally. Cleared on every ResultsReady.
+    QString preserveViewStateForQuery_;
 
     QProcess* helperProcess_ = nullptr;
     QFileSystemWatcher* helperWatcher_ = nullptr;

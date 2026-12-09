@@ -765,6 +765,12 @@ Each milestone should compile, pass tests, and be committed. TDD where practical
 > **Progress tracker** (kept current as milestones land -- check here before resuming
 > work in a fresh session): **M0 ✅ · M1 ✅ · M2 ✅ · M3 ✅ · M4 ✅ · M5 ✅ · M6 ✅ (pending:
 > developer tags `v0.1.0` + pushes).**
+> **Post-0.4.0 (2026-12-09) ✅:** live-monitoring scope + inotify watch budget, partial
+> coverage notice, Automatic Reindex while running, close-write events, stable result
+> refresh, double-click opens (`docs/adr/0015`; CHANGELOG [Unreleased]); then index
+> correctness under live changes: no duplicate rows, renames keep metadata, folder moves
+> without ghosts, changes kept through rebuilds, in-memory path index (`docs/adr/0016`),
+> watcher fixes (recreated folders, overflow, kernel-limit reserve).
 > See `CLAUDE.md` for the workflow conventions (TDD discipline, subagent parallelization,
 > verification requirements) that apply to every remaining milestone.
 
@@ -821,6 +827,11 @@ Each milestone should compile, pass tests, and be committed. TDD where practical
 3. **inotify watch-count ceiling** on large trees when unprivileged. Fallback (interval
    rescan + status-bar notice) accepted as-is; this only bites users who decline the pkexec
    prompt, since the primary path (fanotify via the helper) has no per-directory watch limit.
+   **Implemented 2026-12-09** (`docs/adr/0015`): until then the notice and rescan existed
+   only on paper and the watcher exhausted the shared limit. inotify now watches only the
+   indexed set, at most half of `fs.inotify.max_user_watches` per process; past that the
+   status bar reads "live updates partial" and the Automatic Reindex interval also runs
+   while the app is open.
 4. **No true MFT-speed cold scan** -- honest performance expectations; don't over-promise. (§7.1)
 5. **Multi-user / permission filtering** -- privileged indexer sees everything; single-user
    trust model. Out of scope, stated explicitly in the README. (§2)

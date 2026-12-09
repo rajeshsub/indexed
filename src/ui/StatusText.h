@@ -25,4 +25,9 @@ std::string IndexSummaryText(uint64_t fileCount, const std::vector<std::string>&
 // and "my pattern is broken").
 std::string SearchOptionsText(const SearchOptions& options);
 
+// Appended to the index summary while live monitoring covers only part of
+// the index (docs/adr/0015): "" when complete, otherwise
+// "live updates partial (262,144 folders watched)".
+std::string LiveCoverageText(bool complete, uint64_t watchedDirectories);
+
 }  // namespace indexed

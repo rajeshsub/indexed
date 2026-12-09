@@ -31,4 +31,11 @@ std::string SearchOptionsText(const SearchOptions& options) {
            " | Diacritics: " + OnOff(options.ignoreDiacritics);
 }
 
+std::string LiveCoverageText(bool complete, uint64_t watchedDirectories) {
+    if (complete) {
+        return "";
+    }
+    return "live updates partial (" + FormatFileCount(watchedDirectories) + " folders watched)";
+}
+
 }  // namespace indexed

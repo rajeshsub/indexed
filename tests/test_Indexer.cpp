@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
+#include <stdlib.h>
 
 #include "indexer/Indexer.h"
+#include "indexer/WalkScanner.h"
 #include "mocks/MockChangeMonitor.h"
 #include "mocks/MockFileSystemScanner.h"
 #include "mocks/MockIndexStore.h"
@@ -9,9 +11,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -39,6 +43,8 @@ using indexed::IndexSerializer;
 using indexed::MockChangeMonitor;
 using indexed::MockFileSystemScanner;
 using indexed::MockIndexStore;
+using indexed::MonitorCoverage;
+using indexed::MonitorRequest;
 using indexed::ScanOptions;
 
 namespace {
@@ -52,6 +58,13 @@ FileEntry MakeEntry(std::string name, std::string path, uint64_t size = 1,
     entry.lastModified = lastModified;
     entry.attributes = attributes;
     return entry;
+}
+
+ScanOptions Options(std::vector<std::string> roots, std::vector<std::string> excluded = {}) {
+    ScanOptions options;
+    options.rootPaths = std::move(roots);
+    options.excludedPaths = std::move(excluded);
+    return options;
 }
 
 std::string TempFilePath(const std::string& name) {
@@ -73,6 +86,55 @@ void WireRealBackingPool(NiceMock<MockIndexStore>& store, IndexPool& pool,
     }));
     ON_CALL(store, GetPool()).WillByDefault(ReturnRef(pool));
     ON_CALL(store, GetSearchMutex()).WillByDefault(ReturnRef(mutex));
+}
+
+// A unique, canonical scratch directory, removed on destruction.
+class ScratchDir {
+public:
+    ScratchDir() {
+        std::string pattern = ::testing::TempDir() + "indexed_test_indexer_XXXXXX";
+        std::vector<char> buffer(pattern.begin(), pattern.end());
+        buffer.push_back('\0');
+        const char* made = mkdtemp(buffer.data());
+        path_ = made != nullptr ? std::filesystem::canonical(made).string() : std::string();
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    ScratchDir(const ScratchDir&) = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+    const std::string& Path() const { return path_; }
+
+private:
+    std::string path_;
+};
+
+void WriteText(const std::string& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+// The live entry at `path` in a real store, if any.
+std::optional<IndexPool::EntryView> Live(const indexed::IndexStore& store,
+                                         const std::string& path) {
+    const std::optional<size_t> index = store.GetPool().FindByPath(path);
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    return store.GetPool().GetEntry(*index);
+}
+
+// Live entries at or beneath `dir`.
+size_t LiveCountUnder(const indexed::IndexStore& store, const std::string& dir) {
+    const IndexPool& pool = store.GetPool();
+    size_t count = 0;
+    for (size_t i = 0; i < pool.Count(); ++i) {
+        const std::string_view path = pool.GetEntry(i).path;
+        if (!pool.IsDeleted(i) && (path == dir || path.starts_with(dir + "/"))) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 // Parses a file image handed to an injected IndexFileIo::save.
@@ -304,16 +366,13 @@ TEST(Indexer, RemovePathsCallsRemoveEntriesUnderPathForEachPath) {
     indexer.RemovePaths({"/mnt/usb", "/mnt/old"});
 }
 
-TEST(Indexer, ApplyChangeEventAddedRescansPathAndAppliesEntry) {
+TEST(Indexer, ApplyChangeEventAddedStatsPathAndAppliesEntry) {
     NiceMock<MockFileSystemScanner> scanner;
     NiceMock<MockIndexStore> store;
 
-    EXPECT_CALL(scanner,
-                Scan(Field(&ScanOptions::rootPaths, ElementsAre("/home/user/new.txt")), _, _, _))
-        .WillOnce(Invoke([](const ScanOptions&, indexed::ScanCallback onEntry,
-                            indexed::ProgressCallback, const std::atomic<bool>&) {
-            onEntry(MakeEntry("new.txt", "/home/user/new.txt", 42, 99));
-        }));
+    EXPECT_CALL(scanner, Scan(_, _, _, _)).Times(0);
+    EXPECT_CALL(scanner, StatPath(std::string("/home/user/new.txt")))
+        .WillOnce(Return(MakeEntry("new.txt", "/home/user/new.txt", 42, 99)));
     EXPECT_CALL(store, ApplyAdd(Field(&FileEntry::path, std::string("/home/user/new.txt"))))
         .Times(1);
 
@@ -345,7 +404,9 @@ TEST(Indexer, ApplyChangeEventRenamedCallsApplyRename) {
     EXPECT_CALL(scanner, Scan(_, _, _, _)).Times(0);
     EXPECT_CALL(store, ApplyRename(std::string_view("/home/user/old.txt"),
                                    std::string_view("/home/user/new.txt")))
-        .Times(1);
+        .WillOnce(Return(true));
+    // The store carried the entry over, metadata included: nothing to stat.
+    EXPECT_CALL(scanner, StatPath(_)).Times(0);
 
     Indexer indexer(scanner, store, nullptr, nullptr);
     FileChangeEvent event;
@@ -355,19 +416,15 @@ TEST(Indexer, ApplyChangeEventRenamedCallsApplyRename) {
     indexer.ApplyChangeEvent(event);
 }
 
-TEST(Indexer, ApplyChangeEventModifiedRemovesStaleThenRescansAndAdds) {
+TEST(Indexer, ApplyChangeEventModifiedRemovesStaleThenStatsAndAdds) {
     NiceMock<MockFileSystemScanner> scanner;
     NiceMock<MockIndexStore> store;
     ::testing::Sequence seq;
 
     EXPECT_CALL(store, ApplyRemove(std::string_view("/home/user/changed.txt"))).InSequence(seq);
-    EXPECT_CALL(scanner, Scan(Field(&ScanOptions::rootPaths, ElementsAre("/home/user/changed.txt")),
-                              _, _, _))
+    EXPECT_CALL(scanner, StatPath(std::string("/home/user/changed.txt")))
         .InSequence(seq)
-        .WillOnce(Invoke([](const ScanOptions&, indexed::ScanCallback onEntry,
-                            indexed::ProgressCallback, const std::atomic<bool>&) {
-            onEntry(MakeEntry("changed.txt", "/home/user/changed.txt", 7, 8));
-        }));
+        .WillOnce(Return(MakeEntry("changed.txt", "/home/user/changed.txt", 7, 8)));
     EXPECT_CALL(store, ApplyAdd(Field(&FileEntry::path, std::string("/home/user/changed.txt"))))
         .InSequence(seq);
 
@@ -381,11 +438,8 @@ TEST(Indexer, ApplyChangeEventModifiedRemovesStaleThenRescansAndAdds) {
 TEST(Indexer, ApplyChangeEventFiresMutationCallbackOncePerAppliedChange) {
     NiceMock<MockFileSystemScanner> scanner;
     NiceMock<MockIndexStore> store;
-    ON_CALL(scanner, Scan(_, _, _, _))
-        .WillByDefault(Invoke([](const ScanOptions&, indexed::ScanCallback onEntry,
-                                 indexed::ProgressCallback, const std::atomic<bool>&) {
-            onEntry(MakeEntry("f.txt", "/home/user/f.txt", 1, 2));
-        }));
+    ON_CALL(scanner, StatPath(_))
+        .WillByDefault(Return(MakeEntry("f.txt", "/home/user/f.txt", 1, 2)));
 
     int mutations = 0;
     Indexer indexer(scanner, store, nullptr, nullptr, [&mutations]() { ++mutations; });
@@ -410,13 +464,13 @@ TEST(Indexer, ApplyChangeEventFiresMutationCallbackOncePerAppliedChange) {
     EXPECT_EQ(mutations, 3);
 }
 
-TEST(Indexer, ApplyChangeEventAddedDoesNotFireMutationCallbackWhenRescanFindsNothing) {
+// C5
+TEST(Indexer, ApplyChangeEventAddedDoesNotFireMutationCallbackWhenThePathVanished) {
     NiceMock<MockFileSystemScanner> scanner;
     NiceMock<MockIndexStore> store;
-    // Scanner reports nothing for the path (file vanished before re-scan).
-    EXPECT_CALL(scanner, Scan(_, _, _, _))
-        .WillOnce(Invoke([](const ScanOptions&, indexed::ScanCallback, indexed::ProgressCallback,
-                            const std::atomic<bool>&) {}));
+    // The path is gone by the time it is stat'ed.
+    EXPECT_CALL(scanner, StatPath(std::string("/home/user/ghost.txt")))
+        .WillOnce(Return(std::nullopt));
     EXPECT_CALL(store, ApplyAdd(_)).Times(0);
 
     int mutations = 0;
@@ -445,13 +499,13 @@ TEST(Indexer, StartLiveMonitoringStartsOneMonitorPerRootWithCorrectRoot) {
                 requestedRoots.push_back(root);
             }
             auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
-            EXPECT_CALL(*monitor, StartMonitoring(root, _, _)).Times(1);
+            EXPECT_CALL(*monitor, StartMonitoring(Field(&MonitorRequest::root, root), _)).Times(1);
             return monitor;
         },
         nullptr);
 
     std::atomic<bool> stopToken{true};
-    indexer.StartLiveMonitoring({"/mnt/a", "/mnt/b"}, stopToken);
+    indexer.StartLiveMonitoring(Options({"/mnt/a", "/mnt/b"}), stopToken);
 
     std::lock_guard<std::mutex> lock(requestedRootsMutex);
     ASSERT_EQ(requestedRoots.size(), 2u);
@@ -471,31 +525,27 @@ TEST(Indexer, StartLiveMonitoringAppliesEventsDeliveredByTheMonitor) {
         scanner, store,
         [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
             auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
-            ON_CALL(*monitor, StartMonitoring(_, _, _))
-                .WillByDefault(Invoke([](const std::string&, indexed::ChangeCallback onChange,
-                                         const std::atomic<bool>&) {
+            ON_CALL(*monitor, StartMonitoring(_, _))
+                .WillByDefault(Invoke([](const MonitorRequest& request, const std::atomic<bool>&) {
                     FileChangeEvent event;
                     event.type = FileChangeType::Removed;
                     event.path = "/mnt/a/deleted.txt";
-                    onChange(event);
+                    request.onChange(event);
                 }));
             return monitor;
         },
         nullptr);
 
     std::atomic<bool> stopToken{true};
-    indexer.StartLiveMonitoring({"/mnt/a"}, stopToken);
+    indexer.StartLiveMonitoring(Options({"/mnt/a"}), stopToken);
 }
 
 TEST(Indexer, StartLiveMonitoringAppliesABurstOfEventsInOrderWithoutDroppingAny) {
     NiceMock<MockFileSystemScanner> scanner;
     NiceMock<MockIndexStore> store;
-    ON_CALL(scanner, Scan(_, _, _, _))
-        .WillByDefault(Invoke([](const ScanOptions& options, indexed::ScanCallback onEntry,
-                                 indexed::ProgressCallback, const std::atomic<bool>&) {
-            const std::string& path = options.rootPaths.front();
-            onEntry(MakeEntry(path, path));
-        }));
+    ON_CALL(scanner, StatPath(_)).WillByDefault(Invoke([](const std::string& path) {
+        return std::optional<FileEntry>(MakeEntry(path, path));
+    }));
 
     std::mutex callMutex;
     std::vector<std::string> appliedOps;
@@ -511,6 +561,7 @@ TEST(Indexer, StartLiveMonitoringAppliesABurstOfEventsInOrderWithoutDroppingAny)
         .WillByDefault(Invoke([&](std::string_view oldPath, std::string_view newPath) {
             std::lock_guard<std::mutex> lock(callMutex);
             appliedOps.push_back("rename:" + std::string(oldPath) + "->" + std::string(newPath));
+            return true;
         }));
 
     int mutations = 0;
@@ -525,9 +576,9 @@ TEST(Indexer, StartLiveMonitoringAppliesABurstOfEventsInOrderWithoutDroppingAny)
         scanner, store,
         [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
             auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
-            ON_CALL(*monitor, StartMonitoring(_, _, _))
-                .WillByDefault(Invoke([](const std::string&, indexed::ChangeCallback onChange,
-                                         const std::atomic<bool>&) {
+            ON_CALL(*monitor, StartMonitoring(_, _))
+                .WillByDefault(Invoke([](const MonitorRequest& request, const std::atomic<bool>&) {
+                    const indexed::ChangeCallback& onChange = request.onChange;
                     FileChangeEvent added1;
                     added1.type = FileChangeType::Added;
                     added1.path = "/mnt/a/one.txt";
@@ -558,7 +609,7 @@ TEST(Indexer, StartLiveMonitoringAppliesABurstOfEventsInOrderWithoutDroppingAny)
         });
 
     std::atomic<bool> stopToken{true};
-    indexer.StartLiveMonitoring({"/mnt/a"}, stopToken);
+    indexer.StartLiveMonitoring(Options({"/mnt/a"}), stopToken);
 
     std::lock_guard<std::mutex> lock(callMutex);
     ASSERT_EQ(appliedOps.size(), 4u);
@@ -567,6 +618,136 @@ TEST(Indexer, StartLiveMonitoringAppliesABurstOfEventsInOrderWithoutDroppingAny)
     EXPECT_EQ(appliedOps[2], "rename:/mnt/a/one.txt->/mnt/a/one-renamed.txt");
     EXPECT_EQ(appliedOps[3], "remove:/mnt/a/two.txt");
     EXPECT_EQ(mutations, 4);
+}
+
+// B7
+TEST(Indexer, StartLiveMonitoringHandsEachMonitorItsRootAndTheExclusions) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+
+    std::mutex requestsMutex;
+    std::vector<MonitorRequest> requests;
+    Indexer indexer(
+        scanner, store,
+        [&](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+            auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+            ON_CALL(*monitor, StartMonitoring(_, _))
+                .WillByDefault(Invoke([&](const MonitorRequest& request, const std::atomic<bool>&) {
+                    std::lock_guard<std::mutex> lock(requestsMutex);
+                    requests.push_back(request);
+                }));
+            return monitor;
+        },
+        nullptr);
+
+    std::atomic<bool> stopToken{true};
+    indexer.StartLiveMonitoring(
+        Options({"/no-such-root/a", "/no-such-root/b"}, {"/no-such-root/a/.cache"}), stopToken);
+
+    std::lock_guard<std::mutex> lock(requestsMutex);
+    ASSERT_EQ(requests.size(), 2u);
+    for (const MonitorRequest& request : requests) {
+        EXPECT_TRUE(request.root == "/no-such-root/a" || request.root == "/no-such-root/b");
+        EXPECT_EQ(request.excludedPaths, std::vector<std::string>{"/no-such-root/a/.cache"});
+        EXPECT_TRUE(static_cast<bool>(request.onChange));
+        EXPECT_TRUE(static_cast<bool>(request.onCoverage));
+    }
+}
+
+// B8
+TEST(Indexer, StartLiveMonitoringAppliesOnlyEventsInsideTheScope) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    EXPECT_CALL(store, ApplyRemove(std::string_view("/no-such-root/a/docs/x.txt"))).Times(1);
+    EXPECT_CALL(store, ApplyRemove(std::string_view("/no-such-root/a/.cache/y.bin"))).Times(0);
+    EXPECT_CALL(store, ApplyRemove(std::string_view("/var/log/z.log"))).Times(0);
+
+    int mutations = 0;
+    Indexer indexer(
+        scanner, store,
+        [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+            auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+            ON_CALL(*monitor, StartMonitoring(_, _))
+                .WillByDefault(Invoke([](const MonitorRequest& request, const std::atomic<bool>&) {
+                    request.onChange(FileChangeEvent{FileChangeType::Removed,
+                                                     "/no-such-root/a/.cache/y.bin", ""});
+                    request.onChange(
+                        FileChangeEvent{FileChangeType::Removed, "/var/log/z.log", ""});
+                    request.onChange(
+                        FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/docs/x.txt", ""});
+                }));
+            return monitor;
+        },
+        nullptr, [&mutations]() { ++mutations; });
+
+    std::atomic<bool> stopToken{true};
+    indexer.StartLiveMonitoring(Options({"/no-such-root/a"}, {"/no-such-root/a/.cache"}),
+                                stopToken);
+    EXPECT_EQ(mutations, 1);
+}
+
+// B9
+TEST(Indexer, MonitorCoverageIsMergedIntoTheWatchingStatus) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+
+    std::mutex statusMutex;
+    std::vector<IndexerStatus> watching;
+    Indexer indexer(
+        scanner, store,
+        [](const std::string& root) -> std::unique_ptr<IChangeMonitor> {
+            auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+            const bool partial = root == "/no-such-root/a";
+            ON_CALL(*monitor, StartMonitoring(_, _))
+                .WillByDefault(
+                    Invoke([partial](const MonitorRequest& request, const std::atomic<bool>&) {
+                        MonitorCoverage coverage;
+                        coverage.complete = !partial;
+                        coverage.watchedDirectories = partial ? 3 : 5;
+                        request.onCoverage(coverage);
+                    }));
+            return monitor;
+        },
+        [&](const IndexerStatus& status) {
+            if (status.state == IndexerState::WatchingForChanges) {
+                std::lock_guard<std::mutex> lock(statusMutex);
+                watching.push_back(status);
+            }
+        });
+
+    std::atomic<bool> stopToken{true};
+    indexer.StartLiveMonitoring(Options({"/no-such-root/a", "/no-such-root/b"}), stopToken);
+
+    std::lock_guard<std::mutex> lock(statusMutex);
+    ASSERT_GE(watching.size(), 2u);
+    EXPECT_FALSE(watching.back().liveCoverageComplete);
+    EXPECT_EQ(watching.back().watchedDirectories, 8u);
+}
+
+// C4 (gaps.md #13): a new directory is added as itself, once, with no walk of
+// its contents (they arrive as their own events), using the real scanner.
+TEST(Indexer, ApplyChangeEventAddedDirectoryAddsExactlyThatDirectory) {
+    ScratchDir scratch;
+    ASSERT_FALSE(scratch.Path().empty());
+    const std::string dir = scratch.Path() + "/newdir";
+    std::filesystem::create_directories(dir + "/sub/deeper");
+    for (const char* name : {"a.txt", "sub/b.txt", "sub/deeper/c.txt"}) {
+        std::ofstream(dir + "/" + name) << "x";
+    }
+
+    indexed::WalkScanner scanner;
+    NiceMock<MockIndexStore> store;
+    std::vector<FileEntry> added;
+    ON_CALL(store, ApplyAdd(_)).WillByDefault(Invoke([&](const FileEntry& entry) {
+        added.push_back(entry);
+    }));
+
+    Indexer indexer(scanner, store, nullptr, nullptr);
+    indexer.ApplyChangeEvent(FileChangeEvent{FileChangeType::Added, dir, ""});
+
+    ASSERT_EQ(added.size(), 1u);
+    EXPECT_EQ(added[0].path, dir);
+    EXPECT_NE(added[0].attributes & indexed::kAttrDirectory, 0u);
 }
 
 TEST(Indexer, ApplyChangeEventDuringConcurrentForceRescanBothCompleteWithoutCorruption) {
@@ -614,6 +795,9 @@ TEST(Indexer, ApplyChangeEventDuringConcurrentForceRescanBothCompleteWithoutCorr
             }
             onProgress(options.rootPaths.size(), "scan");
         }));
+    ON_CALL(scanner, StatPath(_)).WillByDefault(Invoke([](const std::string& path) {
+        return std::optional<FileEntry>(MakeEntry(path, path));
+    }));
 
     Indexer indexer(scanner, mockStore, nullptr, nullptr);
 
@@ -878,4 +1062,373 @@ TEST(Indexer, CancelledScanNeitherSwapsInNorSaves) {
     EXPECT_FALSE(indexer.StartIndexing(/*force=*/true, options, "/unused/indexed.idx",
                                        /*nowNs=*/5ULL, /*staleThresholdSeconds=*/3600, &cancel));
     EXPECT_EQ(saves, 0);
+}
+
+// B10 (gaps.md #17): a renamed file keeps its size and dates; it used to
+// come back as a 0 B entry.
+TEST(Indexer, RenamedFileKeepsItsSizeAndDates) {
+    ScratchDir dir;
+    ASSERT_FALSE(dir.Path().empty());
+    WriteText(dir.Path() + "/a.txt", "hello");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+    indexer.ApplyChangeEvent(FileChangeEvent{FileChangeType::Added, dir.Path() + "/a.txt", ""});
+    const uint64_t mtime = Live(store, dir.Path() + "/a.txt")->lastModified;
+
+    std::filesystem::rename(dir.Path() + "/a.txt", dir.Path() + "/b.txt");
+    indexer.ApplyChangeEvent(
+        FileChangeEvent{FileChangeType::Renamed, dir.Path() + "/b.txt", dir.Path() + "/a.txt"});
+
+    EXPECT_FALSE(Live(store, dir.Path() + "/a.txt").has_value());
+    const auto renamed = Live(store, dir.Path() + "/b.txt");
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_EQ(renamed->size, 5u);
+    EXPECT_EQ(renamed->lastModified, mtime);
+    EXPECT_EQ(renamed->name, "b.txt");
+}
+
+// B10b: a rename whose old path was never indexed stats the new path.
+TEST(Indexer, RenameFromAnUnindexedPathStatsTheNewPath) {
+    ScratchDir dir;
+    ASSERT_FALSE(dir.Path().empty());
+    WriteText(dir.Path() + "/new.txt", "abc");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+
+    indexer.ApplyChangeEvent(FileChangeEvent{FileChangeType::Renamed, dir.Path() + "/new.txt",
+                                             dir.Path() + "/never-indexed.txt"});
+
+    const auto entry = Live(store, dir.Path() + "/new.txt");
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->size, 3u);
+}
+
+// B11 (gaps.md #17): a renamed folder takes its whole subtree with it; no
+// ghost rows stay under the old name.
+TEST(Indexer, RenamedDirectoryMovesItsWholeSubtree) {
+    ScratchDir dir;
+    ASSERT_FALSE(dir.Path().empty());
+    std::filesystem::create_directories(dir.Path() + "/d/sub");
+    WriteText(dir.Path() + "/d/f.txt", "1234");
+    WriteText(dir.Path() + "/d/sub/g.txt", "12");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+    ASSERT_TRUE(indexer.IndexPaths({dir.Path()}));
+    ASSERT_EQ(LiveCountUnder(store, dir.Path() + "/d"), 4u);
+
+    std::filesystem::rename(dir.Path() + "/d", dir.Path() + "/e");
+    FileChangeEvent event{FileChangeType::Renamed, dir.Path() + "/e", dir.Path() + "/d"};
+    event.coversSubtree = true;
+    indexer.ApplyChangeEvent(event);
+
+    EXPECT_EQ(LiveCountUnder(store, dir.Path() + "/d"), 0u);
+    EXPECT_EQ(LiveCountUnder(store, dir.Path() + "/e"), 4u);
+    const auto moved = Live(store, dir.Path() + "/e/sub/g.txt");
+    ASSERT_TRUE(moved.has_value());
+    EXPECT_EQ(moved->size, 2u);
+}
+
+// B12: a folder moved out of the tree removes everything beneath it.
+TEST(Indexer, DirectoryMovedOutRemovesItsSubtree) {
+    ScratchDir dir;
+    ScratchDir outside;
+    ASSERT_FALSE(dir.Path().empty());
+    std::filesystem::create_directories(dir.Path() + "/d/sub");
+    WriteText(dir.Path() + "/d/sub/g.txt", "12");
+    WriteText(dir.Path() + "/keep.txt", "k");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+    ASSERT_TRUE(indexer.IndexPaths({dir.Path()}));
+
+    std::filesystem::rename(dir.Path() + "/d", outside.Path() + "/d");
+    FileChangeEvent event{FileChangeType::Removed, dir.Path() + "/d", ""};
+    event.coversSubtree = true;
+    indexer.ApplyChangeEvent(event);
+
+    EXPECT_EQ(LiveCountUnder(store, dir.Path() + "/d"), 0u);
+    EXPECT_TRUE(Live(store, dir.Path() + "/keep.txt").has_value());
+}
+
+// B13 (gaps.md #17, review D3): a populated folder moved into the tree gets
+// its contents indexed, whichever backend reported it.
+TEST(Indexer, DirectoryMovedInIndexesItsContents) {
+    ScratchDir dir;
+    ASSERT_FALSE(dir.Path().empty());
+    std::filesystem::create_directories(dir.Path() + "/d/sub");
+    WriteText(dir.Path() + "/d/f.txt", "1234");
+    WriteText(dir.Path() + "/d/sub/g.txt", "12");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+
+    FileChangeEvent event{FileChangeType::Added, dir.Path() + "/d", ""};
+    event.coversSubtree = true;
+    indexer.ApplyChangeEvent(event);
+
+    EXPECT_EQ(LiveCountUnder(store, dir.Path() + "/d"), 4u);
+    const auto deep = Live(store, dir.Path() + "/d/sub/g.txt");
+    ASSERT_TRUE(deep.has_value());
+    EXPECT_EQ(deep->size, 2u);
+}
+
+// B14: the walk of a moved-in folder skips excluded folders, as a scan does.
+TEST(Indexer, MovedInDirectoryWalkHonoursTheExclusions) {
+    ScratchDir dir;
+    ASSERT_FALSE(dir.Path().empty());
+    std::filesystem::create_directories(dir.Path() + "/d/cache");
+    WriteText(dir.Path() + "/d/f.txt", "1");
+    WriteText(dir.Path() + "/d/cache/x.bin", "2");
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    const std::string root = dir.Path();
+    Indexer indexer(scanner, store, [root](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+        auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+        ON_CALL(*monitor, StartMonitoring(_, _))
+            .WillByDefault(Invoke([root](const MonitorRequest& request, const std::atomic<bool>&) {
+                FileChangeEvent event{FileChangeType::Added, root + "/d", ""};
+                event.coversSubtree = true;
+                request.onChange(event);
+            }));
+        return monitor;
+    });
+
+    // Not stopped: the walk of a moved-in folder stops with monitoring.
+    std::atomic<bool> stopToken{false};
+    indexer.StartLiveMonitoring(Options({root}, {root + "/d/cache"}), stopToken);
+
+    EXPECT_TRUE(Live(store, root + "/d/f.txt").has_value());
+    EXPECT_FALSE(Live(store, root + "/d/cache").has_value());
+    EXPECT_FALSE(Live(store, root + "/d/cache/x.bin").has_value());
+}
+
+// R7 (review P3): a root with no monitor, or whose monitor stops on its own
+// before monitoring is stopped, is reported as not covered.
+TEST(Indexer, RootWithoutAWorkingMonitorIsReportedNotCovered) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    // Whether the last WatchingForChanges status said complete.
+    const auto lastCoverage = [&](const indexed::ChangeMonitorFactory& factory,
+                                  bool stopped) -> std::optional<bool> {
+        std::mutex statusMutex;
+        std::optional<bool> complete;
+        Indexer indexer(scanner, store, factory, [&](const IndexerStatus& status) {
+            if (status.state == IndexerState::WatchingForChanges) {
+                std::lock_guard<std::mutex> lock(statusMutex);
+                complete = status.liveCoverageComplete;
+            }
+        });
+        std::atomic<bool> stopToken{stopped};
+        indexer.StartLiveMonitoring(Options({"/no-such-root/a"}), stopToken);
+        std::lock_guard<std::mutex> lock(statusMutex);
+        return complete;
+    };
+
+    EXPECT_EQ(
+        lastCoverage([](const std::string&) -> std::unique_ptr<IChangeMonitor> { return nullptr; },
+                     /*stopped=*/true),
+        std::optional<bool>(false));
+
+    EXPECT_EQ(lastCoverage(
+                  [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+                      auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+                      ON_CALL(*monitor, StartMonitoring(_, _))
+                          .WillByDefault(
+                              Invoke([](const MonitorRequest& request, const std::atomic<bool>&) {
+                                  request.onCoverage(MonitorCoverage{true, 4});
+                              }));
+                      return monitor;
+                  },
+                  /*stopped=*/false),
+              std::optional<bool>(false));
+}
+
+namespace {
+
+// A monitor that hands its MonitorRequest to the test, which then delivers
+// events through it from the test thread, until monitoring is stopped.
+class RelayMonitor : public IChangeMonitor {
+public:
+    explicit RelayMonitor(std::shared_ptr<std::optional<MonitorRequest>> slot,
+                          std::shared_ptr<std::mutex> slotMutex)
+        : slot_(std::move(slot)), slotMutex_(std::move(slotMutex)) {}
+    bool IsAvailable(const std::string&) const override { return true; }
+    void StartMonitoring(const MonitorRequest& request,
+                         const std::atomic<bool>& stopToken) override {
+        {
+            std::lock_guard<std::mutex> lock(*slotMutex_);
+            *slot_ = request;
+        }
+        request.onCoverage(MonitorCoverage{true, 1});
+        while (!stopToken.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    std::shared_ptr<std::optional<MonitorRequest>> slot_;
+    std::shared_ptr<std::mutex> slotMutex_;
+};
+
+struct Relay {
+    std::shared_ptr<std::optional<MonitorRequest>> slot =
+        std::make_shared<std::optional<MonitorRequest>>();
+    std::shared_ptr<std::mutex> mutex = std::make_shared<std::mutex>();
+
+    indexed::ChangeMonitorFactory Factory() const {
+        return [slot = slot, mutex = mutex](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+            return std::make_unique<RelayMonitor>(slot, mutex);
+        };
+    }
+    bool WaitReady() const {
+        for (int i = 0; i < 2000; ++i) {
+            {
+                std::lock_guard<std::mutex> lock(*mutex);
+                if (slot->has_value()) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    void Send(const FileChangeEvent& event) const {
+        MonitorRequest request;
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            request = **slot;
+        }
+        request.onChange(event);
+    }
+};
+
+}  // namespace
+
+// P7a (review P7): while live changes are buffered (a rebuild is running),
+// nothing reaches the store; replaying applies them, in order.
+TEST(Indexer, BufferedLiveChangesApplyOnlyOnReplayInOrder) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    std::vector<std::string> applied;
+    ON_CALL(store, ApplyRemove(_)).WillByDefault(Invoke([&](std::string_view path) {
+        applied.push_back(std::string(path));
+    }));
+    Relay relay;
+    Indexer indexer(scanner, store, relay.Factory());
+    std::atomic<bool> stop{false};
+    std::thread monitoring(
+        [&]() { indexer.StartLiveMonitoring(Options({"/no-such-root/a"}), stop); });
+    ASSERT_TRUE(relay.WaitReady());
+
+    indexer.BeginBufferingLiveChanges();
+    relay.Send(FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/1", ""});
+    relay.Send(FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/2", ""});
+    EXPECT_TRUE(applied.empty());
+
+    EXPECT_TRUE(indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true));
+    EXPECT_THAT(applied, ElementsAre("/no-such-root/a/1", "/no-such-root/a/2"));
+    relay.Send(FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/3", ""});
+    EXPECT_EQ(applied.size(), 3u);
+    EXPECT_FALSE(indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true));
+
+    stop.store(true);
+    monitoring.join();
+}
+
+// P7b: changes past the buffer's limit are lost, so coverage is reported
+// incomplete; a later rebuild that loses none reports it complete again.
+TEST(Indexer, BufferOverflowReportsCoverageIncompleteUntilALosslessRound) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    int removes = 0;
+    ON_CALL(store, ApplyRemove(_)).WillByDefault(Invoke([&](std::string_view) { ++removes; }));
+    std::mutex statusMutex;
+    std::optional<bool> lastComplete;
+    Relay relay;
+    Indexer indexer(scanner, store, relay.Factory(), [&](const IndexerStatus& status) {
+        if (status.state == IndexerState::WatchingForChanges) {
+            std::lock_guard<std::mutex> lock(statusMutex);
+            lastComplete = status.liveCoverageComplete;
+        }
+    });
+    indexer.SetLiveChangeBufferLimit(2);
+    std::atomic<bool> stop{false};
+    std::thread monitoring(
+        [&]() { indexer.StartLiveMonitoring(Options({"/no-such-root/a"}), stop); });
+    ASSERT_TRUE(relay.WaitReady());
+    const auto complete = [&]() {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        return lastComplete;
+    };
+
+    indexer.BeginBufferingLiveChanges();
+    for (int i = 0; i < 3; ++i) {
+        relay.Send(
+            FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/" + std::to_string(i), ""});
+    }
+    EXPECT_EQ(complete(), std::optional<bool>(false));
+    indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true);
+    EXPECT_EQ(removes, 2);
+    EXPECT_EQ(complete(), std::optional<bool>(false));
+    EXPECT_FALSE(indexer.LiveCoverageComplete());
+
+    // A cancelled rebuild catches nothing up, lossless or not.
+    indexer.BeginBufferingLiveChanges();
+    relay.Send(FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/y", ""});
+    indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/false);
+    EXPECT_EQ(complete(), std::optional<bool>(false));
+
+    indexer.BeginBufferingLiveChanges();
+    relay.Send(FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/x", ""});
+    indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true);
+    EXPECT_EQ(complete(), std::optional<bool>(true));
+    EXPECT_TRUE(indexer.LiveCoverageComplete());
+
+    stop.store(true);
+    monitoring.join();
+}
+
+// R15 (review): with two roots on one filesystem, fanotify's filesystem-wide
+// marks make both monitors report every change; each change is applied once,
+// by the monitor whose root it is under.
+TEST(Indexer, AChangeReportedByEveryRootsMonitorIsAppliedOnce) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    EXPECT_CALL(store, ApplyRemove(std::string_view("/no-such-root/a/x.txt"))).Times(1);
+    Indexer indexer(scanner, store, [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+        auto monitor = std::make_unique<NiceMock<MockChangeMonitor>>();
+        ON_CALL(*monitor, StartMonitoring(_, _))
+            .WillByDefault(Invoke([](const MonitorRequest& request, const std::atomic<bool>&) {
+                request.onChange(
+                    FileChangeEvent{FileChangeType::Removed, "/no-such-root/a/x.txt", ""});
+            }));
+        return monitor;
+    });
+    std::atomic<bool> stopToken{true};
+    indexer.StartLiveMonitoring(Options({"/no-such-root/a", "/no-such-root/b"}), stopToken);
+}
+
+// R16 (review): coverage reads incomplete until every monitor has said how
+// much it watches; a long initial watch walk is not complete coverage.
+TEST(Indexer, CoverageIsIncompleteUntilTheMonitorsReport) {
+    NiceMock<MockFileSystemScanner> scanner;
+    NiceMock<MockIndexStore> store;
+    std::vector<bool> reported;
+    Indexer indexer(
+        scanner, store,
+        [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
+            return std::make_unique<NiceMock<MockChangeMonitor>>();
+        },
+        [&](const IndexerStatus& status) {
+            if (status.state == IndexerState::WatchingForChanges) {
+                reported.push_back(status.liveCoverageComplete);
+            }
+        });
+    std::atomic<bool> stopToken{true};
+    indexer.StartLiveMonitoring(Options({"/no-such-root/a"}), stopToken);
+    ASSERT_FALSE(reported.empty());
+    EXPECT_EQ(std::count(reported.begin(), reported.end(), true), 0);
 }

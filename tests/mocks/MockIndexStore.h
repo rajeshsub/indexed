@@ -15,7 +15,7 @@ public:
 
     MOCK_METHOD(void, ApplyAdd, (const FileEntry& entry), (override));
     MOCK_METHOD(void, ApplyRemove, (std::string_view path), (override));
-    MOCK_METHOD(void, ApplyRename, (std::string_view oldPath, std::string_view newPath),
+    MOCK_METHOD(bool, ApplyRename, (std::string_view oldPath, std::string_view newPath),
                 (override));
     MOCK_METHOD(void, RemoveEntriesUnderPath, (std::string_view pathPrefix), (override));
 

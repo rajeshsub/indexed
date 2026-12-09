@@ -91,6 +91,13 @@ public:
     void RequestSettingsChange(std::vector<std::string> oldRoots, ScanOptions newOptions,
                                uint64_t staleThresholdSeconds, bool monitorAfter);
 
+    // The Automatic Reindex while the app keeps running (docs/adr/0015): a
+    // full rescan like RequestIndexing(force=true) that never reports busy,
+    // so search stays enabled on the current index until the new one is
+    // swapped in. It cancels nothing; any later rebuild or Settings change
+    // cancels it.
+    void RequestBackgroundRebuild(ScanOptions options, bool monitorAfter);
+
     // Loads the index file written by the elevated helper and swaps it in.
     // Requests arriving while one is queued or running cause at most one
     // more load. A missing or invalid file leaves the live index untouched.
@@ -121,14 +128,20 @@ private:
     // Re-applies removals made during a scan; true if there were any.
     bool FinishScan();
     void CancelScans();
+    // reportBusy false: the background rebuild, which neither counts toward
+    // pendingBusy_ nor reports busy.
     void RunIndexing(bool force, const ScanOptions& options, uint64_t staleThresholdSeconds,
-                     bool monitorAfter, const std::shared_ptr<std::atomic<bool>>& cancel);
+                     bool monitorAfter, const std::shared_ptr<std::atomic<bool>>& cancel,
+                     bool reportBusy);
     void RunSettingsChange(const std::vector<std::string>& oldRoots, const ScanOptions& newOptions,
                            uint64_t staleThresholdSeconds, bool monitorAfter,
                            const std::shared_ptr<std::atomic<bool>>& cancel);
     void RunReload();
-    void StartMonitoring(const std::vector<std::string>& roots);
+    void StartMonitoring(const ScanOptions& options);
     void StopMonitoring();
+    // Whether live monitoring is running on exactly `options`' scope.
+    bool IsMonitoring(const ScanOptions& options) const;
+    void ForgetCancelToken(const std::shared_ptr<std::atomic<bool>>& cancel);
     void ReportStatus(const IndexerStatus& status);
     void ReportIndexChanged(IndexChange::Kind kind);
     void BeginBusy();
@@ -172,6 +185,10 @@ private:
 
     std::atomic<bool> monitorStop_{false};
     std::thread monitorThread_;
+    // The scope monitoring was started on; empty while stopped. Worker
+    // thread only.
+    std::optional<ScanOptions> monitoredOptions_;
+    std::atomic<bool> monitorRunning_{false};
 
     std::thread worker_;
     std::thread fileOpsWorker_;

@@ -7,10 +7,16 @@
 #include <QDrag>
 #include <QHash>
 #include <QHeaderView>
+#include <QItemSelection>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QList>
+#include <QScrollBar>
 #include <QUrl>
+
+#include <algorithm>
+#include <iterator>
+#include <vector>
 
 namespace indexed {
 
@@ -31,9 +37,8 @@ QMimeData* BuildFileMimeData(const QStringList& paths, FileTransfer transfer) {
 
     QList<QUrl> urls;
     urls.reserve(paths.size());
-    for (const QString& path : paths) {
-        urls.append(QUrl::fromLocalFile(path));
-    }
+    std::transform(paths.cbegin(), paths.cend(), std::back_inserter(urls),
+                   [](const QString& path) { return QUrl::fromLocalFile(path); });
     mime->setUrls(urls);
     mime->setText(paths.join('\n'));
 
@@ -65,6 +70,16 @@ ResultView::ResultView(QWidget* parent) : QTreeView(parent) {
     // indicator when the user first lands on the Size column. Qt's default
     // is ascending-first on every column.
     connect(header(), &QHeaderView::sectionClicked, this, &ResultView::OnHeaderClicked);
+    // Double-click opens. doubleClicked, not activated: activated also fires
+    // on a single click when the style asks for single-click activation
+    // (KDE's setting), and one click must only select. QTreeView emits
+    // nothing for a double-click on the empty area below the rows; the
+    // validity check is belt and braces.
+    connect(this, &QAbstractItemView::doubleClicked, this, [this](const QModelIndex& index) {
+        if (index.isValid()) {
+            emit OpenRequested(FullPathForRow(index.row()));
+        }
+    });
 }
 
 void ResultView::SetResultModel(ResultModel* model) {
@@ -112,9 +127,47 @@ QStringList ResultView::SelectedFullPaths() const {
     return paths;
 }
 
+bool ResultView::ApplyResults(std::vector<DisplayEntry> entries, bool preserveViewState) {
+    if (model_ == nullptr) {
+        return false;
+    }
+    // A model reset doesn't re-run the header's sort (only a header click
+    // does), so sort here, before the one reset, rather than SetEntries
+    // followed by sortByColumn (two resets, and the rows briefly in engine
+    // order under an arrow claiming otherwise).
+    const QHeaderView* head = header();
+    if (head->isSortIndicatorShown() && head->sortIndicatorSection() >= 0) {
+        ResultModel::SortEntries(entries, head->sortIndicatorSection(), head->sortIndicatorOrder());
+    }
+    if (!preserveViewState) {
+        model_->SetEntries(std::move(entries));
+        // The reset clears the selection but keeps the scroll value; a new
+        // search starts at the top.
+        scrollToTop();
+        return true;
+    }
+    // Comparing up to kMaxSearchResults rows is cheap next to a reset, and a
+    // live refresh usually returns exactly what is on screen.
+    if (model_->HasSameRows(entries)) {
+        return false;
+    }
+    const SelectionSnapshot snapshot = SnapshotSelection();
+    model_->SetEntries(std::move(entries));
+    RestoreSelection(snapshot);
+    return true;
+}
+
 ResultView::SelectionSnapshot ResultView::SnapshotSelection() const {
     SelectionSnapshot snapshot;
     snapshot.hadFocus = hasFocus();
+    snapshot.verticalScrollValue = verticalScrollBar()->value();
+    snapshot.horizontalScrollValue = horizontalScrollBar()->value();
+    // Any x inside the viewport hits a column (the last section stretches),
+    // so this is the row drawn at the top edge.
+    const QModelIndex top = indexAt(QPoint(1, 1));
+    if (top.isValid()) {
+        snapshot.topVisiblePath = FullPathForRow(top.row());
+    }
     if (selectionModel() == nullptr) {
         return snapshot;
     }
@@ -130,12 +183,10 @@ void ResultView::RestoreSelection(const SelectionSnapshot& snapshot) {
     if (model_ == nullptr || selectionModel() == nullptr) {
         return;
     }
-    if (snapshot.selectedPaths.isEmpty() && snapshot.currentPath.isEmpty()) {
-        return;
-    }
 
-    // One pass over the fresh snapshot: a result set is at most a few
-    // thousand rows and this only runs on a live-monitoring refresh.
+    // One pass over the fresh snapshot: a result set is at most
+    // kMaxSearchResults rows and this only runs when a live-monitoring
+    // refresh actually changed the rows.
     QHash<QString, int> rowForPath;
     const int rows = model_->rowCount();
     rowForPath.reserve(rows);
@@ -143,15 +194,30 @@ void ResultView::RestoreSelection(const SelectionSnapshot& snapshot) {
         rowForPath.insert(FullPathForRow(row), row);
     }
 
-    bool first = true;
+    // One selection change for the lot: selecting row by row costs a
+    // selection merge per row, quadratic in the rows selected.
+    std::vector<int> selectedRows;
+    selectedRows.reserve(static_cast<size_t>(snapshot.selectedPaths.size()));
     for (const QString& path : snapshot.selectedPaths) {
         const auto it = rowForPath.constFind(path);
-        if (it == rowForPath.constEnd()) {
-            continue;
+        if (it != rowForPath.constEnd()) {
+            selectedRows.push_back(*it);
         }
-        const auto flag = first ? QItemSelectionModel::ClearAndSelect : QItemSelectionModel::Select;
-        selectionModel()->select(model_->index(*it, 0), flag | QItemSelectionModel::Rows);
-        first = false;
+    }
+    std::sort(selectedRows.begin(), selectedRows.end());
+    QItemSelection selection;
+    for (size_t i = 0; i < selectedRows.size();) {
+        size_t last = i;
+        while (last + 1 < selectedRows.size() && selectedRows[last + 1] == selectedRows[last] + 1) {
+            ++last;
+        }
+        selection.append(QItemSelectionRange(model_->index(selectedRows[i], 0),
+                                             model_->index(selectedRows[last], 0)));
+        i = last + 1;
+    }
+    if (!selection.isEmpty()) {
+        selectionModel()->select(selection,
+                                 QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     }
 
     const auto currentIt = rowForPath.constFind(snapshot.currentPath);
@@ -162,6 +228,24 @@ void ResultView::RestoreSelection(const SelectionSnapshot& snapshot) {
     if (snapshot.hadFocus) {
         setFocus(Qt::OtherFocusReason);
     }
+
+    // The viewport goes back last: restoring the current row above
+    // auto-scrolls to it, which must not win over where the user was looking.
+    // At the very top, stay there: rows a refresh adds above the old first
+    // row are then seen, not hidden above the viewport.
+    const auto topIt = rowForPath.constFind(snapshot.topVisiblePath);
+    if (snapshot.verticalScrollValue == 0) {
+        scrollToTop();
+    } else if (topIt != rowForPath.constEnd()) {
+        scrollTo(model_->index(*topIt, 0), QAbstractItemView::PositionAtTop);
+    } else {
+        // Lay out the new rows first so the scroll range is current and
+        // setValue clamps against it, not the range of the old rows.
+        executeDelayedItemsLayout();
+        verticalScrollBar()->setValue(snapshot.verticalScrollValue);
+    }
+    // Both the auto-scroll and scrollTo may move sideways to show column 0.
+    horizontalScrollBar()->setValue(snapshot.horizontalScrollValue);
 }
 
 QMenu* ResultView::BuildContextMenu(QWidget* parent) {
@@ -280,9 +364,8 @@ void ResultView::startDrag(Qt::DropActions supportedActions) {
     }
     QList<int> rowNumbers;
     rowNumbers.reserve(rows.size());
-    for (const QModelIndex& index : rows) {
-        rowNumbers.append(index.row());
-    }
+    std::transform(rows.cbegin(), rows.cend(), std::back_inserter(rowNumbers),
+                   [](const QModelIndex& index) { return index.row(); });
     auto* drag = new QDrag(this);
     drag->setMimeData(BuildDragMimeData(rowNumbers));
     drag->exec(supportedActions, Qt::CopyAction);

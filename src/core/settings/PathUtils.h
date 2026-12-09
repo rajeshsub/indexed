@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace indexed {
@@ -61,6 +62,18 @@ std::string CanonicalizeBestEffort(const std::string& path);
 // on SelectedRoots so "/" plus "/home" can never both be indexed
 // (indexed-plan.md §12.1, §18).
 std::vector<std::string> CollapseRedundantRoots(const std::vector<std::string>& roots);
+
+// True if `path` is `base` itself or lies beneath it, compared on whole path
+// components: "/home/user/a" is under "/home/user", "/home/userfoo" is not,
+// and every absolute path is under "/". Both must be absolute and
+// trailing-slash-stripped (CanonicalizeBestEffort output). The one rule the
+// scanner, the live monitors and the live-event filter all use for roots and
+// exclusions, so what gets indexed and what gets watched never disagree.
+bool IsPathUnderOrEqual(std::string_view path, std::string_view base);
+
+// True if `path` is under or equal to any entry of `excludedPaths` (each
+// already canonical, as above).
+bool IsPathExcluded(std::string_view path, const std::vector<std::string>& excludedPaths);
 
 // Formats with thousands separators, e.g. 1234567 -> "1,234,567".
 std::string FormatFileCount(uint64_t count);

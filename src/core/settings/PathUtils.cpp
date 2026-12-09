@@ -92,21 +92,6 @@ std::string StripTrailingSlash(std::string path) {
     return path;
 }
 
-// True if `path` is equal to `ancestor` or nested directly/indirectly under
-// it, comparing on whole path components ("/home/user" is under "/home" but
-// "/home/userfoo" is not). Both arguments must already be canonical and
-// trailing-slash-stripped.
-bool IsUnderOrEqual(std::string_view path, const std::string& ancestor) {
-    if (path == ancestor) {
-        return true;
-    }
-    if (ancestor == "/") {
-        return path.size() > 1 && path.front() == '/';
-    }
-    return path.size() > ancestor.size() && path.compare(0, ancestor.size(), ancestor) == 0 &&
-           path[ancestor.size()] == '/';
-}
-
 }  // namespace
 
 std::string CanonicalizeBestEffort(const std::string& path) {
@@ -127,9 +112,9 @@ std::vector<std::string> CollapseRedundantRoots(const std::vector<std::string>& 
 
     std::vector<std::string> minimal;
     for (const std::string& candidate : canonical) {
-        const bool absorbed =
-            std::any_of(minimal.begin(), minimal.end(),
-                        [&](const std::string& kept) { return IsUnderOrEqual(candidate, kept); });
+        const bool absorbed = std::any_of(
+            minimal.begin(), minimal.end(),
+            [&](const std::string& kept) { return IsPathUnderOrEqual(candidate, kept); });
         if (!absorbed) {
             minimal.push_back(candidate);
         }
@@ -186,6 +171,23 @@ std::string FormatLocationList(const std::vector<std::string>& roots) {
         result += root;
     }
     return result;
+}
+
+bool IsPathUnderOrEqual(std::string_view path, std::string_view base) {
+    if (path == base) {
+        return true;
+    }
+    if (base == "/") {
+        return path.size() > 1 && path.front() == '/';
+    }
+    return path.size() > base.size() && path.compare(0, base.size(), base) == 0 &&
+           path[base.size()] == '/';
+}
+
+bool IsPathExcluded(std::string_view path, const std::vector<std::string>& excludedPaths) {
+    return std::any_of(
+        excludedPaths.begin(), excludedPaths.end(),
+        [&](const std::string& excluded) { return IsPathUnderOrEqual(path, excluded); });
 }
 
 }  // namespace indexed

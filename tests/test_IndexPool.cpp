@@ -2,6 +2,11 @@
 
 #include "indexer/IFileSystemScanner.h"
 #include "storage/IndexPool.h"
+#include <map>
+#include <optional>
+#include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 using indexed::ApplyTokenSpans;
@@ -193,4 +198,79 @@ TEST(IndexPool, LoadFromPathPoolRebuildsNameTokenSpansIdenticallyToAddEntry) {
     ApplyTokenSpans(reloadedEntry.nameLower, reloadedEntry.nameTokenSpans, reloadedTokens);
 
     EXPECT_EQ(reloadedTokens, originalTokens);
+}
+
+// The path index behind FindByPath (gaps.md #17) must track adds, deletes,
+// re-adds, loads and moves of the pool.
+TEST(IndexPool, FindByPathTracksAddsDeletesAndReAdds) {
+    IndexPool pool;
+    for (int i = 0; i < 1000; ++i) {
+        const std::string name = "f" + std::to_string(i);
+        pool.AddEntry(MakeEntry(name, "/d/" + name, 1, 1));
+    }
+    ASSERT_TRUE(pool.FindByPath("/d/f500").has_value());
+    EXPECT_EQ(*pool.FindByPath("/d/f500"), 500u);
+    pool.MarkDeleted(500);
+    EXPECT_FALSE(pool.FindByPath("/d/f500").has_value());
+    pool.AddEntry(MakeEntry("f500", "/d/f500", 2, 2));
+    ASSERT_TRUE(pool.FindByPath("/d/f500").has_value());
+    EXPECT_EQ(*pool.FindByPath("/d/f500"), 1000u);
+    EXPECT_FALSE(pool.FindByPath("/d/f5000").has_value());
+    ASSERT_TRUE(pool.FindByPath("/d/f50").has_value());
+    EXPECT_EQ(*pool.FindByPath("/d/f50"), 50u);
+}
+
+TEST(IndexPool, FindByPathWorksAfterALoadAndAMove) {
+    IndexPool built;
+    built.AddEntry(MakeEntry("a", "/x/a", 1, 1));
+    built.AddEntry(MakeEntry("b", "/x/b", 1, 1));
+    IndexPool loaded = IndexPool::LoadFromPathPool(built.Meta(), built.PathPool());
+    ASSERT_TRUE(loaded.FindByPath("/x/b").has_value());
+    EXPECT_EQ(*loaded.FindByPath("/x/b"), 1u);
+
+    IndexPool moved = std::move(loaded);
+    ASSERT_TRUE(moved.FindByPath("/x/a").has_value());
+    EXPECT_EQ(*moved.FindByPath("/x/a"), 0u);
+}
+
+// gaps.md #25, differential: with a hash that collides constantly, the path
+// index (hash slots plus the collision list, including promotion when a
+// slot frees up) must agree with a plain map of live paths over random
+// adds, re-adds and deletes.
+TEST(IndexPool, FindByPathAgreesWithAReferenceUnderConstantCollisions) {
+    IndexPool pool([](std::string_view path) -> uint64_t { return path.size() % 3; });
+    std::map<std::string, size_t> reference;
+    std::mt19937 rng(20261209);
+    std::uniform_int_distribution<int> pathDist(0, 59);
+    std::uniform_int_distribution<int> opDist(0, 2);
+    const auto pathFor = [](int n) {
+        return "/p/" + std::string(static_cast<size_t>(n % 7), 'x') + std::to_string(n);
+    };
+
+    for (int step = 0; step < 5000; ++step) {
+        const std::string path = pathFor(pathDist(rng));
+        if (opDist(rng) == 0) {
+            const auto live = reference.find(path);
+            if (live != reference.end()) {
+                pool.MarkDeleted(live->second);
+                reference.erase(live);
+            }
+        } else {
+            pool.AddEntry(MakeEntry(path.substr(3), path, 1, 1));
+            reference[path] = pool.Count() - 1;
+        }
+        if (step % 50 == 0) {
+            for (int n = 0; n < 60; ++n) {
+                const std::string probe = pathFor(n);
+                const auto expected = reference.find(probe);
+                const std::optional<size_t> found = pool.FindByPath(probe);
+                if (expected == reference.end()) {
+                    ASSERT_FALSE(found.has_value()) << probe << " at step " << step;
+                } else {
+                    ASSERT_TRUE(found.has_value()) << probe << " at step " << step;
+                    ASSERT_EQ(*found, expected->second) << probe << " at step " << step;
+                }
+            }
+        }
+    }
 }

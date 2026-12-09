@@ -1,5 +1,7 @@
 #pragma once
 
+#include <absl/container/flat_hash_map.h>
+
 #include "indexer/IFileSystemScanner.h"
 #include "storage/EntryMeta.h"
 #include <cstdint>
@@ -67,19 +69,30 @@ public:
         std::span<const TokenSpan> nameTokenSpans;
     };
 
+    using PathHash = uint64_t (*)(std::string_view path);
+
+    IndexPool() = default;
+    // Uses `pathHash` for the path index instead of abseil's hash: tests
+    // pass a deliberately colliding one to exercise the collision list.
+    explicit IndexPool(PathHash pathHash) : pathHash_(pathHash) {}
+
     // Appends entry to the pools; entries are never physically removed
-    // (offsets must stay stable), see MarkDeleted for removal.
+    // (offsets must stay stable), see MarkDeleted for removal. A live entry
+    // already at the same path is marked deleted: the newest one wins.
     void AddEntry(const FileEntry& entry);
 
     size_t Count() const;
+    // Reserves room for `entries` entries' fixed-size records and path index.
+    void Reserve(size_t entries);
     EntryView GetEntry(size_t index) const;
 
     void MarkDeleted(size_t index);
     bool IsDeleted(size_t index) const;
 
-    // Linear scan; acceptable at the scale of incremental changes applied by
-    // IndexStore (M1). Revisit with a path->index map only if profiling shows
-    // it's needed.
+    // The live (not deleted) entry at exactly `path`, if any. Constant time
+    // through an in-memory path index (docs/adr/0016-in-memory-path-index.md):
+    // every live change looks a path up, and a scan per change over millions
+    // of entries held the writer lock long enough to stall searches.
     std::optional<size_t> FindByPath(std::string_view path) const;
 
     const std::vector<EntryMeta>& Meta() const;
@@ -103,6 +116,21 @@ private:
     std::vector<TokenSpan> nameTokenSpans_;
     std::vector<uint32_t> nameTokenStart_;
     std::vector<uint16_t> nameTokenCount_;
+
+    // Path index (docs/adr/0016), in-memory only and rebuilt on load: hash of
+    // a live entry's path -> its index. Keyed by the hash rather than the
+    // path so it holds no second copy of the path pool. Two live paths whose
+    // hashes collide can't share a slot, so the later one goes in
+    // collidedEntries_ and FindByPath falls back to scanning that (in
+    // practice empty) list.
+    static uint64_t DefaultPathHash(std::string_view path);
+    PathHash pathHash_ = &DefaultPathHash;
+    absl::flat_hash_map<uint64_t, uint32_t> liveIndexByPathHash_;
+    std::vector<uint32_t> collidedEntries_;
+
+    void IndexLivePath(size_t index);
+    void UnindexLivePath(size_t index);
+    std::string_view PathAt(size_t index) const;
 };
 
 }  // namespace indexed

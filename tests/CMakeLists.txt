@@ -16,6 +16,9 @@ add_executable(indexed_tests
     test_IndexService.cpp
     test_WalkScanner.cpp
     test_InotifyWatcher.cpp
+    test_InotifyWatchBudget.cpp
+    test_MonitorScope.cpp
+    test_ReindexSchedule.cpp
     test_FanotifyMonitor.cpp
     test_Elevation.cpp
     test_MountEnumerator.cpp

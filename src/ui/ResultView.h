@@ -5,13 +5,17 @@
 #include <QTreeView>
 
 #include "ui/ResultModel.h"
+#include <vector>
 
 namespace indexed {
 
 // QTreeView over ResultModel (indexed-plan.md §19): Name/Path/Size/Date
 // columns at 250/350/90/140, full-row extended selection, alternating rows,
 // click-to-sort with Size descending-first, header drag-reorder, drag-out as
-// text/uri-list, context menu + keyboard actions.
+// text/uri-list, context menu + keyboard actions. Double-click opens a file;
+// it listens to doubleClicked, not activated, because activated also fires on
+// a single click when the desktop asks for single-click activation (KDE's
+// setting), and one click must only select.
 //
 // Action policy: everything that is pure clipboard or drag -- Ctrl+C /
 // Ctrl+X (file-object copy/cut, docs/adr/0013), context Copy / Cut / Copy
@@ -35,15 +39,40 @@ public:
     QString FullPathForRow(int row) const;
     QStringList SelectedFullPaths() const;
 
-    // Selected rows + the current row, keyed by full path so they survive a
-    // ResultModel::SetEntries (a full model reset that otherwise drops
-    // selection, current index, and keyboard focus). A live-monitoring
-    // refresh re-runs the query while the user may be mid-interaction with a
-    // row; RestoreSelection puts them back on the same file afterwards.
+    // Replaces the displayed results; MainWindow calls this for every
+    // completed search. If the header shows a sort indicator, `entries` are
+    // sorted by it (ResultModel::SortEntries) before display, so the model
+    // resets exactly once and the rows always match the header's arrow.
+    //
+    // preserveViewState == false (the user typed a new search): plain
+    // replace, so the selection clears and the view starts at the top.
+    //
+    // preserveViewState == true (a live-monitoring refresh, which re-runs
+    // the query on every index change): if the sorted rows equal what is on
+    // screen (ResultModel::HasSameRows) nothing happens at all -- no reset,
+    // no scroll -- and it returns false. Otherwise the rows are replaced and
+    // RestoreSelection puts the user back where they were.
+    //
+    // Returns true if the model changed.
+    bool ApplyResults(std::vector<DisplayEntry> entries, bool preserveViewState);
+
+    // The user's place in the list, keyed by full path so it survives a
+    // ResultModel::SetEntries (a full model reset that otherwise drops the
+    // selection, current index and keyboard focus, and keeps only the raw
+    // scroll value, whatever rows now sit there): selected rows, the current
+    // row, focus, the file shown at the top of the viewport and the scroll
+    // values.
+    // RestoreSelection puts all of it back after a live refresh. The top
+    // file goes back to the top of the viewport; if it is gone, the previous
+    // vertical scroll value is kept (clamped to the new range) instead of
+    // jumping to the top. The horizontal scroll value is always kept.
     struct SelectionSnapshot {
         QStringList selectedPaths;
         QString currentPath;
         bool hadFocus = false;
+        QString topVisiblePath;
+        int verticalScrollValue = 0;
+        int horizontalScrollValue = 0;
     };
     SelectionSnapshot SnapshotSelection() const;
     void RestoreSelection(const SelectionSnapshot& snapshot);
@@ -61,7 +90,7 @@ public:
     QMimeData* BuildDragMimeData(const QList<int>& rows) const;
 
 signals:
-    void OpenRequested(const QString& path);                    // Enter / context Open
+    void OpenRequested(const QString& path);                    // Enter / double-click / Open
     void RevealRequested(const QString& path);                  // Ctrl+Enter / context reveal
     void TrashRequested(const QStringList& paths);              // Delete
     void DeletePermanentlyRequested(const QStringList& paths);  // Shift+Delete

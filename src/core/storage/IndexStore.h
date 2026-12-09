@@ -4,6 +4,7 @@
 #include "storage/IIndexStore.h"
 #include "storage/IndexPool.h"
 #include <cstdint>
+#include <mutex>
 #include <shared_mutex>
 #include <string_view>
 
@@ -20,6 +21,9 @@ namespace indexed {
 //  - Incremental: ApplyAdd/ApplyRemove/ApplyRename/RemoveEntriesUnderPath
 //    mutate the live pool in place (each takes the exclusive lock itself),
 //    applied by the Indexer (M3) in response to fanotify/inotify events.
+//    ApplyAdd replaces a live entry at the same path (never two rows for one
+//    path); ApplyRename carries size, dates and attributes over to the new
+//    path and returns false, changing nothing, when the old path isn't live.
 //  - Load: LoadPool() atomically installs an already-built pool (e.g. from
 //    IndexSerializer::Load) under the exclusive lock, distinct from the
 //    streaming BeginWrite/AddEntry/EndWrite path used for a fresh scan.
@@ -37,7 +41,7 @@ public:
 
     void ApplyAdd(const FileEntry& entry) override;
     void ApplyRemove(std::string_view path) override;
-    void ApplyRename(std::string_view oldPath, std::string_view newPath) override;
+    bool ApplyRename(std::string_view oldPath, std::string_view newPath) override;
     void RemoveEntriesUnderPath(std::string_view pathPrefix) override;
 
     void LoadPool(IndexPool pool, uint64_t buildTimestampNs, uint64_t lastMonitorStopNs) override;
@@ -62,6 +66,8 @@ public:
 private:
     IndexPool pool_;
     IndexPool stagingPool_;
+    // Guards stagingPool_ only; lock it before mutex_ when taking both.
+    std::mutex stagingMutex_;
     mutable std::shared_mutex mutex_;
     uint64_t buildTimestampNs_ = 0;
     uint64_t lastMonitorStopNs_ = 0;
