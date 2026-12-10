@@ -38,6 +38,14 @@
   </provides>
 
   <releases>
+    <release version="0.5.0" date="2026-12-11">
+      <description>
+        <p>Live updates no longer use up the system's inotify watch limit and keep sorting,
+        selection and scroll position as files change. Nested btrfs subvolumes and a
+        separately mounted /home are indexed and kept up to date, folder renames and moves
+        are tracked correctly, and the taskbar shows the new indexed icon.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-09-25">
       <description>
         <p>The search window no longer freezes during index work, rebuilds, or file
