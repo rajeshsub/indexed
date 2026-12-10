@@ -147,7 +147,6 @@ private:
     void BeginBusy();
     void EndBusy();
 
-    IFileSystemScanner& scanner_;
     IIndexStore& store_;
     std::string idxFilePath_;
     FileOperationRunner fileOperationRunner_;
