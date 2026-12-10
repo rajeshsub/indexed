@@ -10,6 +10,16 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "indexed targets Linux only.")
 endif()
 
+# ---------- Sanitizers: the whole program, third-party code included ----------
+# Set before FetchContent so absl and re2 are built with the same flags as our
+# code. absl's hash tables change their layout under AddressSanitizer, so a
+# mix of instrumented and uninstrumented code crashes inside absl.
+option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
+if(ENABLE_ASAN)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address)
+endif()
+
 # ---------- Third-party via FetchContent (docs/adr/0004) ----------
 # NOTE: strict warnings are applied only to our own targets (cmake/CompilerWarnings.cmake),
 # after FetchContent, so third-party code isn't held to -Werror.
@@ -80,12 +90,6 @@ pkg_check_modules(BLKID REQUIRED IMPORTED_TARGET blkid)
 
 # ---------- Strict warnings for our own targets ----------
 include(cmake/CompilerWarnings.cmake)
-
-option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
-if(ENABLE_ASAN)
-    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address)
-endif()
 
 # ---------- Subdirectories ----------
 enable_testing()

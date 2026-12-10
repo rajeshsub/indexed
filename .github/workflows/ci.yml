@@ -135,7 +135,9 @@ jobs:
           restore-keys: fetchcontent-release-
 
       - name: Configure CMake (with coverage)
-        run: cmake --preset linux-gcc-release -DCMAKE_CXX_FLAGS="--coverage" -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+        # Atomic counters: the scanner and monitors run code on several threads
+        # at once, and plain counters then race and come out negative.
+        run: cmake --preset linux-gcc-release -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic" -DCMAKE_EXE_LINKER_FLAGS="--coverage"
 
       - name: Build
         run: cmake --build --preset linux-gcc-release --parallel
