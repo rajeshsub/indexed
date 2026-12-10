@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Fixed
 - `indexed` no longer uses up the system's inotify watch limit (KDE kept
   asking to raise it). Unelevated, it watches only the folders it indexes,
