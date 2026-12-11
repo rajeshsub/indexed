@@ -41,13 +41,9 @@ jobs:
       contents: read
       security-events: write
       actions: read  # osv-scanner-reusable-pr.yml's SARIF upload step needs this
-    # Scans for known-vulnerable dependencies (rule 18). Coverage note: OSV-Scanner
-    # recognizes lockfile formats (package-lock.json, requirements.txt, Cargo.lock,
-    # etc.); indexed's core/ dependencies are pinned via CMake FetchContent GIT_TAG
-    # (docs/adr/0004), which has no such manifest, so this scan currently has nothing
-    # C++-side to check against. Kept wired so it starts covering automatically if a
-    # scanned-ecosystem manifest is ever added, and so Python tooling deps
-    # (pre-commit's own resolved versions) stay covered.
+    # Scans for known-vulnerable dependencies (rule 18). The C++ dependencies are
+    # pinned to commits in CMakeLists.txt; OSV-Scanner reads them from
+    # osv-scanner-custom.json, which tools/deps_inventory.py keeps in step.
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@6e4298ebc4db23e847df9b2e2de2939d6f066c67 # v2.5.1
 
   build-debug:
@@ -79,6 +75,22 @@ jobs:
       - name: Run Tests
         working-directory: build/debug
         run: ctest --output-on-failure --output-junit ctest-results.xml
+
+      # The root helper run as root (docs/adr/0018): fanotify on the runner's
+      # ext4 disk, and the inotify fallback on a btrfs subvolume in a loop
+      # file. A skipped test fails the step.
+      - name: Run root helper tests
+        shell: bash
+        run: |
+          sudo apt-get install -y btrfs-progs
+          truncate -s 512M "$RUNNER_TEMP/btrfs.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs.img"
+          sudo mkdir -p /mnt/btrfs
+          sudo mount -o loop "$RUNNER_TEMP/btrfs.img" /mnt/btrfs
+          sudo INDEXED_TEST_BTRFS_DIR=/mnt/btrfs build/debug/tests/indexed_tests \
+            --gtest_filter='HelperElevated.*' | tee "$RUNNER_TEMP/elevated.log"
+          ! grep -q 'SKIPPED' "$RUNNER_TEMP/elevated.log"
+          grep -q 'PASSED  \] 2 tests' "$RUNNER_TEMP/elevated.log"
 
       # Test-suite wall-clock duration, tracked over time (rule 25). JUnit's
       # root <testsuite time="..."> is CTest's own aggregate timing -- no
@@ -366,8 +378,63 @@ jobs:
           ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1"
         run: ctest --output-on-failure
 
+  # .rpm and .deb packages with the root helper (docs/adr/0018). Each is
+  # built on its own distribution, installed, and checked.
+  package-rpm:
+    needs: lint
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 45
+
+    steps:
+      - name: Install build dependencies
+        run: dnf install -y cmake gcc-c++ make git qt6-qtbase-devel libblkid-devel rpm-build python3 findutils
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build package
+        run: packaging/build-package.sh rpm
+
+      - name: Install and check package
+        run: |
+          dnf install -y build/package/*.rpm
+          packaging/check-installed-package.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-rpm
+          path: build/package/*.rpm
+          if-no-files-found: error
+
+  package-deb:
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config qt6-base-dev libgl1-mesa-dev libblkid-dev dpkg-dev file
+
+      - name: Build package
+        run: packaging/build-package.sh deb
+
+      - name: Install and check package
+        run: |
+          sudo apt-get install -y ./build/package/*.deb
+          sudo packaging/check-installed-package.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-deb
+          path: build/package/*.deb
+          if-no-files-found: error
+
   release:
-    needs: [ build-debug, build-release, build-asan ]
+    needs: [ build-debug, build-release, build-asan, package-rpm, package-deb ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -397,16 +464,33 @@ jobs:
       - name: Build AppImage
         run: packaging/appimage/build-appimage.sh
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+
       # Release integrity verification (docs/adr/0010): checksums published on
       # every release; signed tags deferred until a maintained signing key exists.
       - name: Generate checksums
-        working-directory: packaging/appimage
-        run: sha256sum indexed-x86_64.AppImage > SHA256SUMS
+        run: |
+          cp packaging/appimage/indexed-x86_64.AppImage dist/
+          cd dist && sha256sum -- * > SHA256SUMS
+
+      # The release notes are this version's CHANGELOG.md section.
+      - name: Extract release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v head="## [$version]" '
+            index($0, head) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: |
-            packaging/appimage/indexed-x86_64.AppImage
-            packaging/appimage/SHA256SUMS
+          body_path: release-notes.md
+          files: dist/*
           fail_on_unmatched_files: true

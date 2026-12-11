@@ -85,24 +85,35 @@ only loads/searches the on-disk index in-process.
 
 ---
 
-## Releases
+## Install
 
-Prebuilt `indexed-x86_64.AppImage` builds are attached to
-[GitHub Releases](https://github.com/rajeshsub/indexed/releases) on tagged versions.
+Each [release](https://github.com/rajeshsub/indexed/releases) has an `.rpm` (built on
+Fedora 44), a `.deb` (built on Ubuntu 24.04) and an AppImage. Install a package if you
+want **Index > Elevate for Full-System Access**:
+
+```bash
+sudo dnf install ./indexed-*.x86_64.rpm   # Fedora
+sudo apt install ./indexed_*_amd64.deb    # Ubuntu, Debian
+```
+
+The packages install `indexed` and its root helper, `/usr/libexec/indexed/indexed-helper`.
+
+The AppImage bundles Qt and runs without installing anything:
 
 ```bash
 chmod +x indexed-x86_64.AppImage
 ./indexed-x86_64.AppImage
 ```
 
-The AppImage bundles Qt; no system Qt install is required to run it. The first action
-that needs full-filesystem monitoring (fanotify) prompts once via `pkexec`/polkit for
-the lifetime of the GUI session -- see "Privileged monitoring" below.
+It doesn't contain the root helper, so on its own it runs unelevated (see "Privileged
+monitoring"). With a package installed as well, the AppImage elevates through the
+package's helper.
 
-Each release also publishes a `SHA256SUMS` file. Verify the download before running it:
+Each release also publishes a `SHA256SUMS` file. Verify what you downloaded before
+running it:
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 Git tags are not currently GPG-signed (docs/adr/0010-release-integrity-verification.md);
@@ -149,10 +160,22 @@ copy in every case.
 
 ## Privileged monitoring
 
-Full-system live monitoring uses `fanotify`, which requires root; `indexed-helper`
-requests that once per GUI session via `pkexec` (see
-`docs/adr/0008-privileged-helper-and-elevation.md`). Without elevation, indexed still
+Full-system live monitoring uses `fanotify`, which requires root. **Index > Elevate for
+Full-System Access** asks for an administrator password through polkit and runs
+`indexed-helper` as root until you close `indexed` (see
+`docs/adr/0008-privileged-helper-and-elevation.md`). Without elevation, `indexed` still
 works fully, falling back to unprivileged `inotify` watches per indexed root.
+
+What runs as root, and what it can see:
+
+- Only the helper the `.rpm` or `.deb` installed. `indexed` won't run a helper that anyone
+  but root could change, so a copy in a build folder or inside the AppImage is never used
+  (`docs/adr/0018-helper-ships-in-native-packages.md`). The GUI itself never runs as root.
+- The helper reads file names, sizes and dates under the folders you index, including
+  folders your account can't open, such as other users' homes and `/root`. It doesn't read
+  file contents.
+- Those names end up in your index (`~/.cache/indexed/indexed.idx`), which is saved
+  readable only by you (mode 0600), as are the helper's status file and log.
 
 `inotify` needs one watch per folder, and `fs.inotify.max_user_watches` is a single
 limit shared by every program you run (desktop, file managers, editors, sync clients).
@@ -179,17 +202,8 @@ the same folders) are kept and applied once the rebuild finishes. A burst of mor
 about 100,000 changes during one rebuild is more than `indexed` holds on to; it then
 shows "live updates partial" until the next rebuild.
 
-The polkit policy (`packaging/polkit/org.indexed.helper.policy`) must be registered on
-the system for the `pkexec` prompt to appear -- `cmake --install` places it under
-`share/polkit-1/actions` on distro-style installs. **The AppImage does not do this
-automatically** (AppImages are installer-free by design); until a proper first-run
-installer exists, copy it once manually:
-
-```bash
-./indexed-x86_64.AppImage --appimage-extract usr/share/polkit-1/actions/org.indexed.helper.policy
-sudo cp squashfs-root/usr/share/polkit-1/actions/org.indexed.helper.policy /usr/share/polkit-1/actions/
-rm -rf squashfs-root
-```
+Running `indexed` from a source build? Build and install the package once for the
+helper, and the build-tree GUI will use it (see "Building the packages").
 
 ---
 
@@ -212,15 +226,19 @@ rm -rf squashfs-root
 | GCC or Clang | C++20 support |
 | Qt 6 | Widgets + DBus (system package, e.g. `qt6-qtbase-devel` on Fedora) |
 | Git | any recent |
+| Python 3 | any recent (a test of `tools/deps_inventory.py`) |
 
 Third-party dependencies (**re2**, **abseil**, **utf8proc**, **GoogleTest**) are fetched
-automatically by CMake's `FetchContent` -- no manual installation needed.
+automatically by CMake's `FetchContent` -- no manual installation needed. Each is pinned
+to a full commit, and CI checks those commits for known vulnerabilities through
+`osv-scanner-custom.json`, which `tools/deps_inventory.py` keeps in step with
+`CMakeLists.txt`.
 
-**Platform testing:** this is a solo side project, and Fedora (XFCE) is the only distro
-it's actually been run on. There's nothing Fedora-specific in the code, and it's reasonably
-expected to work on other mainstream distros (Ubuntu, Arch, openSUSE, etc.), but that's
-untested, not verified. If you hit an issue on another distro,
-[open an issue](https://github.com/rajeshsub/indexed/issues) -- happy to fix it.
+**Platform testing:** this is a solo side project. Day to day it runs on Fedora 44 with
+KDE Plasma (Wayland). CI builds and installs the `.rpm` on Fedora 44 and the `.deb` on
+Ubuntu 24.04 and runs the test suite on Ubuntu, but the GUI hasn't been used on other
+distributions or desktops. If you hit an issue there,
+[open an issue](https://github.com/rajeshsub/indexed/issues).
 
 ### Quick build
 
@@ -256,6 +274,21 @@ cmake --build --preset linux-gcc-release --target bench_SearchEngine bench_WalkS
 
 CI tracks both, plus test-suite duration, as trend charts on every push to `main`.
 
+### Building the packages
+
+```bash
+packaging/build-package.sh rpm   # on Fedora; needs rpm-build
+packaging/build-package.sh deb   # on Ubuntu or Debian; needs dpkg-dev
+```
+
+The package lands in `build/package/`. On Fedora without `rpm-build`, a container works:
+
+```bash
+podman run --rm -v "$PWD":/src:Z -w /src registry.fedoraproject.org/fedora:44 bash -c \
+  'dnf install -y cmake gcc-c++ make git qt6-qtbase-devel libblkid-devel rpm-build python3 &&
+   packaging/build-package.sh rpm'
+```
+
 ### Building the AppImage
 
 ```bash
@@ -282,10 +315,13 @@ indexed/
   docs/architecture.md   Current system shape (components, data flow, runtime flows)
   packaging/
     indexed.desktop, icons/, metainfo/  desktop integration + AppStream metadata
-    polkit/       polkit policy for indexed-helper elevation
+    polkit/       polkit policy template for indexed-helper elevation
     appimage/     build-appimage.sh, AppImage output (gitignored)
-  .github/workflows/  CI: lint, build+test, ASAN, coverage, benchmarks, dependency
-                      scan, release (AppImage on tag)
+    build-package.sh, check-installed-package.sh   .rpm/.deb build and install check
+  tools/        deps_inventory.py (dependency pins and the OSV scan list)
+  .github/workflows/  CI: lint, build+test (including root helper tests), ASAN,
+                      coverage, benchmarks, dependency scan, .rpm/.deb packages,
+                      release (packages and AppImage on tag)
   CMakeLists.txt
   CMakePresets.json
   build.sh      Convenience wrapper: build.sh [debug|release|asan|test|all|clean]

@@ -1,10 +1,12 @@
 #include "storage/IndexSerializer.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "storage/Crc32.h"
 #include "storage/EntryMeta.h"
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -125,28 +127,29 @@ bool IndexSerializer::WriteFileAtomically(const std::string& filepath,
     // crash or power loss mid-write leaves either the old index or the new one intact,
     // never a truncated/partial file in filepath's place.
     const std::string tempPath = filepath + ".tmp";
-    {
-        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out.good()) {
-            std::remove(tempPath.c_str());
-            return false;
-        }
+    // Owner-only, whatever the umask or a leftover temp file's mode: an index
+    // made while elevated holds names from folders only root can read
+    // (docs/adr/0018).
+    const int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                        S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return false;
     }
-
-    FILE* file = std::fopen(tempPath.c_str(), "rb");
-    if (file == nullptr || fsync(fileno(file)) != 0) {
-        if (file != nullptr) {
-            std::fclose(file);
+    bool written = fchmod(fd, S_IRUSR | S_IWUSR) == 0;
+    for (size_t offset = 0; written && offset < bytes.size();) {
+        const ssize_t n = write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n < 0 && errno == EINTR) {
+            continue;
         }
+        written = n > 0;
+        offset += written ? static_cast<size_t>(n) : 0;
+    }
+    written = written && fsync(fd) == 0;
+    written = close(fd) == 0 && written;
+    if (!written) {
         std::remove(tempPath.c_str());
         return false;
     }
-    std::fclose(file);
 
     if (std::rename(tempPath.c_str(), filepath.c_str()) != 0) {
         std::remove(tempPath.c_str());

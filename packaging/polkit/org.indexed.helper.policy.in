@@ -5,11 +5,9 @@
   <vendor>indexed</vendor>
   <vendor_url>https://github.com/rajeshsub/indexed</vendor_url>
 
-  <!-- indexed-plan.md §9.2 / docs/adr/0008-privileged-helper-and-elevation.md:
-       pkexec-on-demand is the sole v0.1.0 elevation path. This action is
-       invoked once per GUI session (session-lifetime helper), not per
-       privileged operation, via `pkexec indexed-helper` from the GUI's
-       "Elevate for full-system access" action. -->
+  <!-- docs/adr/0008 and docs/adr/0018: the GUI's "Elevate for Full-System
+       Access" action runs `pkexec @INDEXED_HELPER_PATH@` once per session.
+       CMake fills in the path; pkexec matches this action to the program by it. -->
   <action id="org.indexed.helper.run">
     <description>Run the indexed privileged indexer and file-monitor helper</description>
     <message>Authentication is required to index and monitor all files on this system</message>
@@ -19,7 +17,6 @@
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/indexed-helper</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">@INDEXED_HELPER_PATH@</annotate>
   </action>
 </policyconfig>

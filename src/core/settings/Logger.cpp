@@ -1,11 +1,16 @@
 #include "settings/Logger.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "settings/PathUtils.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
+#include <sstream>
 
 namespace indexed {
 
@@ -74,12 +79,26 @@ bool Logger::Log(std::string_view message, LogLevel level) {
         return false;
     }
 
-    std::ofstream file(logPath_, std::ios::app);
-    if (!file.is_open()) {
+    // Owner-only, an existing log included: once elevated it can name folders
+    // only root can read (docs/adr/0018).
+    const int fd =
+        open(logPath_.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
         return false;
     }
-    file << '[' << Timestamp() << "] [" << LogLevelName(level) << "] " << message << '\n';
-    return file.good();
+    std::ostringstream line;
+    line << '[' << Timestamp() << "] [" << LogLevelName(level) << "] " << message << '\n';
+    const std::string text = line.str();
+    bool written = fchmod(fd, S_IRUSR | S_IWUSR) == 0;
+    for (size_t offset = 0; written && offset < text.size();) {
+        const ssize_t n = write(fd, text.data() + offset, text.size() - offset);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        written = n > 0;
+        offset += written ? static_cast<size_t>(n) : 0;
+    }
+    return close(fd) == 0 && written;
 }
 
 LogLevel Logger::Level() const {

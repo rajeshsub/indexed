@@ -45,7 +45,7 @@ uint64_t NowNs() {
 
 MainWindow::MainWindow(Settings& settings, IndexStore& store, ISearchEngine& engine,
                        IFileSystemScanner& scanner, ChangeMonitorFactory monitorFactory,
-                       FileOperationRunner fileOperationRunner, QStringList helperCommand,
+                       FileOperationRunner fileOperationRunner, HelperCommandSource helperCommand,
                        std::string idxFilePath, std::string logPath, QWidget* parent)
     : QMainWindow(parent),
       settings_(settings),
@@ -599,6 +599,18 @@ void MainWindow::ElevateForFullAccess() {
     if (elevated_ || helperProcess_ != nullptr) {
         return;  // elevated or elevating already: one helper at a time (§9.2)
     }
+    const QStringList command = helperCommand_();
+    if (command.isEmpty()) {
+        auto* box = new QMessageBox(
+            QMessageBox::Information, tr("indexed"),
+            tr("Full-system access needs indexed's root helper, which the .rpm and .deb "
+               "packages install.\nInstall the package for your distribution from the "
+               "Releases page, then try again."),
+            QMessageBox::Ok, this);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->open();
+        return;
+    }
 
     // Reacts to QProcess's signals instead of waitForStarted(), so the UI
     // keeps running while pkexec starts (docs/adr/0014).
@@ -615,7 +627,7 @@ void MainWindow::ElevateForFullAccess() {
         helperProcess_ = nullptr;
     });
     connect(helperProcess_, &QProcess::finished, this, &MainWindow::OnHelperFinished);
-    helperProcess_->start(helperCommand_.first(), helperCommand_.mid(1));
+    helperProcess_->start(command.first(), command.mid(1));
 }
 
 void MainWindow::OnHelperFinished() {

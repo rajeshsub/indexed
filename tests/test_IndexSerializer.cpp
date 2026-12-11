@@ -259,6 +259,33 @@ TEST(IndexSerializerTest, SaveLeavesNoStrayTempFile) {
     std::remove(path.c_str());
 }
 
+// An index can hold names from folders only root can read (docs/adr/0018), so
+// it is saved readable by its owner only, whatever the umask, an existing
+// file's mode or a leftover temp file's mode.
+TEST(IndexSerializerTest, SaveCreatesAFileOnlyItsOwnerCanRead) {
+    IndexPool pool;
+    pool.AddEntry(MakeEntry("a.txt", "/a.txt", 1, 1));
+    const std::string path = TempFilePath("owner_only");
+    struct RestoreUmask {
+        mode_t old = umask(0);
+        ~RestoreUmask() { umask(old); }
+    } restoreUmask;
+
+    ASSERT_TRUE(IndexSerializer::Save(path, pool, 1, 0));
+    struct stat st{};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, mode_t{0600}) << "new file";
+
+    ASSERT_EQ(chmod(path.c_str(), 0644), 0);
+    std::ofstream(path + ".tmp") << "stale";
+    ASSERT_EQ(chmod((path + ".tmp").c_str(), 0644), 0);
+    ASSERT_TRUE(IndexSerializer::Save(path, pool, 2, 0));
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, mode_t{0600}) << "replacing a 0644 file and temp file";
+
+    std::remove(path.c_str());
+}
+
 // A tombstoned entry (IndexPool::MarkDeleted) must not come back to life
 // across a save/load cycle: the on-disk record has no deleted flag, so Save
 // has to leave tombstones out entirely.

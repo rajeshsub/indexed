@@ -55,10 +55,12 @@ export PATCHELF="$TOOLS_DIR/patchelf"
 if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     cmake --preset linux-gcc-release
 fi
-cmake --build "$BUILD_DIR" --target indexed indexed-helper --parallel
+cmake --build "$BUILD_DIR" --target indexed --parallel
 
+# The GUI only. Root can't run a helper from inside a mounted AppImage, so the
+# helper ships in the .rpm and .deb packages instead (docs/adr/0018).
 rm -rf "$APPDIR"
-cmake --install "$BUILD_DIR" --prefix "$APPDIR/usr"
+cmake --install "$BUILD_DIR" --prefix "$APPDIR/usr" --component gui
 
 export QMAKE="${QMAKE:-$(command -v qmake6 || command -v qmake)}"
 # linuxdeploy's bundled `strip` predates RELR (.relr.dyn) sections and rejects
@@ -70,7 +72,6 @@ rm -f "$APPIMAGE_DIR"/indexed-*.AppImage
     cd "$APPIMAGE_DIR"
     "$TOOLS_DIR/linuxdeploy" \
         --appdir "$APPDIR" \
-        --executable "$APPDIR/usr/bin/indexed-helper" \
         --desktop-file "$APPDIR/usr/share/applications/indexed.desktop" \
         --icon-file "$ROOT_DIR/packaging/icons/indexed.png" \
         --plugin qt \

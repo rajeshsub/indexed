@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 
 #include "settings/Logger.h"
 #include <filesystem>
@@ -107,4 +108,26 @@ TEST(Logger, LevelReturnsConstructedThreshold) {
 TEST(Logger, DefaultConstructedLevelIsWarning) {
     Logger logger(TempFilePath("default_level"));
     EXPECT_EQ(logger.Level(), LogLevel::Warning);
+}
+
+// The log can name folders only root can read once elevated (docs/adr/0018):
+// it is created readable by its owner only, and an older 0644 log is tightened.
+TEST(Logger, LogFileIsReadableByItsOwnerOnly) {
+    const std::string path = TempFilePath("owner_only");
+    const mode_t oldUmask = umask(0);
+    Logger logger(path, LogLevel::Info);
+    const bool logged = logger.Log("first");
+    umask(oldUmask);
+    ASSERT_TRUE(logged);
+    struct stat st{};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, mode_t{0600}) << "new log";
+
+    ASSERT_EQ(chmod(path.c_str(), 0644), 0);
+    ASSERT_TRUE(logger.Log("second"));
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, mode_t{0600}) << "existing 0644 log";
+    EXPECT_NE(ReadFile(path).find("first"), std::string::npos);
+    EXPECT_NE(ReadFile(path).find("second"), std::string::npos);
+    std::filesystem::remove(path);
 }

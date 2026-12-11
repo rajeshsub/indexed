@@ -1,0 +1,38 @@
+{
+  "results": [
+    {
+      "packages": [
+        {
+          "package": {
+            "name": "https://github.com/google/googletest",
+            "commit": "f8d7d77c06936315286eb55f8de22cd23c188571"
+          }
+        },
+        {
+          "package": {
+            "name": "https://github.com/abseil/abseil-cpp",
+            "commit": "4447c7562e3bc702ade25105912dce503f0c4010"
+          }
+        },
+        {
+          "package": {
+            "name": "https://github.com/google/re2",
+            "commit": "2d866a3d0753f4f4fce93cccc6c59c4b052d7db4"
+          }
+        },
+        {
+          "package": {
+            "name": "https://github.com/JuliaStrings/utf8proc",
+            "commit": "34db3f7954e9298e89f42641ac78e0450f80a70d"
+          }
+        },
+        {
+          "package": {
+            "name": "https://github.com/google/benchmark",
+            "commit": "192ef10025eb2c4cdd392bc502f0c852196baa48"
+          }
+        }
+      ]
+    }
+  ]
+}

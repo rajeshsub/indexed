@@ -253,6 +253,7 @@ private slots:
     void sizeColumnSortPersistsAcrossANewSearch();
     void searchBoxIsDisabledOnlyForRebuildsAndSettingsChanges();
     void decliningElevationReturnsToLocalIndexing();
+    void elevatingWithoutAnInstalledHelperExplainsAndRunsNothing();
     void aSettingsChangeSentToAHelperThatExitsIsNotLost();
     void elevatingDuringTheFirstScanKeepsSearchDisabledUntilAnIndexArrives();
     void trashAndDeleteShowRowsAsPendingThenRemoveThem();
@@ -381,7 +382,7 @@ std::unique_ptr<MainWindow> TestMainWindow::MakeWindow(FileOperationRunner runne
     }
     auto window = std::make_unique<MainWindow>(
         *settings_, *store_, engine_, scanner_, std::move(monitorFactory), std::move(runner),
-        std::move(helperCommand), idx_, dir_ + "/indexed.log");
+        [helperCommand]() { return helperCommand; }, idx_, dir_ + "/indexed.log");
     window->show();
     return window;
 }
@@ -507,6 +508,32 @@ void TestMainWindow::decliningElevationReturnsToLocalIndexing() {
     QTest::qWait(300);
     QVERIFY(elevate->isEnabled());
     QVERIFY(SearchFor(*window, QString::fromStdString(ItemQuery(9))));
+}
+
+// No trusted helper is installed (a build-tree or AppImage GUI without the
+// package): Elevate explains what's needed and starts nothing.
+void TestMainWindow::elevatingWithoutAnInstalledHelperExplainsAndRunsNothing() {
+    auto window = MakeWindow(MainWindow::RunFileOperation, QStringList{});
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    QAction* elevate = window->findChild<QAction*>("elevateAction");
+    const QString elevateText = elevate->text();
+
+    elevate->trigger();
+
+    QMessageBox* box = nullptr;
+    QVERIFY(PumpUntil(
+        [&]() {
+            box = window->findChild<QMessageBox*>();
+            return box != nullptr && box->isVisible();
+        },
+        5000));
+    QVERIFY(box->text().contains("package"));
+    QCOMPARE(window->findChild<QProcess*>(), nullptr);
+    QVERIFY(elevate->isEnabled());
+    QCOMPARE(elevate->text(), elevateText);
+    QVERIFY(SearchFor(*window, QString::fromStdString(ItemQuery(9))));
+    box->close();
 }
 
 // Review finding: pkexec starts before its password prompt, so a Settings
