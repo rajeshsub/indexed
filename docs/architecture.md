@@ -11,10 +11,10 @@ is updated when structure changes (engineering-standards rule 19).
 | `src/core/storage/` | part of `indexed_core` | -- | On-disk/in-memory index: `EntryMeta`, `IndexPool` (flat byte-pool layout, `docs/adr/0006`, with an in-memory path index, `docs/adr/0016`), `IndexStore`, `IndexSerializer` (binary format, `docs/adr/0003`), CRC-32 validation |
 | `src/core/search/` | part of `indexed_core` | `storage/` | Query execution: `ISearchEngine` contract, `TokenMatcher` (word-set matching), `SimdSearch` (AVX2/SSE4.2 substring search with runtime dispatch), RE2-backed regex (`docs/adr/0001`) |
 | `src/core/indexer/` | part of `indexed_core` | `storage/`, `search/`, `platform/` | Orchestration: `WalkScanner` (`getdents64`+`statx` directory walk, `docs/adr/0002`), `Indexer` (scan/load/monitor control flow), `IndexService` (the GUI's worker: runs every index load, scan, save, Settings change, reload and Trash/Delete off the UI thread, `docs/adr/0014`), `SaveThrottle` (helper live-save pacing), `FanotifyMonitor`/`InotifyWatcher` (`IChangeMonitor` implementations, `docs/adr/0007`), `MonitorScope` (which live events may touch the index: roots minus exclusions), `InotifyWatchBudget` (process-wide cap of half of `fs.inotify.max_user_watches`), `ReindexSchedule` (when the Automatic Reindex is due, `docs/adr/0015`), `StatusFile` (GUI<->helper status handoff) |
-| `src/core/platform/` | part of `indexed_core` | -- | `MountEnumerator` (mount/hotplug detection via `/proc/self/mountinfo` + libblkid), `Elevation` (pkexec/PKEXEC_UID handling, `docs/adr/0008`), `WalkBoundary` (where every directory walk stops: mount points and read-only btrfs subvolumes; used by the scanner, the inotify watcher and live folder walks, `docs/adr/0017`) |
+| `src/core/platform/` | part of `indexed_core` | -- | `MountEnumerator` (mount/hotplug detection via `/proc/self/mountinfo` + libblkid), `Elevation` (pkexec/PKEXEC_UID handling, `docs/adr/0008`), `HelperLocator` (finds the installed root helper and refuses one that anyone but root could change, `docs/adr/0018`), `WalkBoundary` (where every directory walk stops: mount points and read-only btrfs subvolumes; used by the scanner, the inotify watcher and live folder walks, `docs/adr/0017`) |
 | `src/core/settings/` | part of `indexed_core` | -- | `Settings`+`IniFile` (persisted config, schema in `indexed-plan.md` §12.1), `PathUtils` (XDG/portable-mode data dir resolution; the one "path under or excluded" rule the scanner and monitors share), `Logger` (severity-filtered append log, `docs/adr/0009`) |
 | `src/ui/` | `indexed_ui_core`, `indexed_ui_widgets`, `indexed` (executable: `main.cpp` only) | `indexed_core`, Qt 6 (Widgets, DBus) | `MainWindow`, search bar, result view/model, Settings/FirstRun dialogs, `IndexFileWatcher`, `UiStallDetector`, `AppIdentity` (window icon built in from `packaging/icons`, desktop file name `indexed`). Only process in the system that is never privileged. The UI thread never does index work, joins a thread, or waits on the file manager over D-Bus (`docs/adr/0014`). |
-| `src/helper/` | `indexed-helper` (executable) | `indexed_core` | Privileged process: runs the actual directory scan and live-monitoring, elevated via `pkexec` for the lifetime of the GUI session |
+| `src/helper/` | `indexed-helper` (executable) | `indexed_core` | Privileged process: runs the actual directory scan and live-monitoring, elevated via `pkexec` for the lifetime of the GUI session. Installed root-owned to `/usr/libexec/indexed` by the `.rpm`/`.deb` packages (`docs/adr/0018`) |
 
 `indexed_core` is Qt-free C++20 (testable without a display); `indexed_ui_*` is the only
 Qt-dependent code.
@@ -39,7 +39,8 @@ Qt-dependent code.
 
 - **`indexed` (GUI, unprivileged)** and **`indexed-helper` (privileged)** are two separate
   OS processes. The GUI never runs as root; `indexed-helper` is launched once via
-  `pkexec` for the GUI session's lifetime (`docs/adr/0008`).
+  `pkexec` for the GUI session's lifetime (`docs/adr/0008`), from its installed path
+  only (`docs/adr/0018`).
 - **GUI <-> helper channel:** Unix signals (`SIGHUP` rescan, `SIGUSR1`, `SIGTERM` shutdown)
   plus a shared `StatusFile` for progress. The on-disk index (`.idx`) is whole-file-reload,
   not a delta protocol -- the GUI loads/searches it in-process; it never talks to the
@@ -103,12 +104,13 @@ Qt-dependent code.
 | Dependency | Brought in via | Purpose |
 |------------|----------------|---------|
 | Qt 6 (Widgets, DBus, Test) | system `find_package` | GUI toolkit; DBus for `FileManager1` reveal-in-folder |
-| RE2 | FetchContent (`docs/adr/0004`) | Regex search backend |
+| RE2 | FetchContent (`docs/adr/0004`), pinned to a commit and scanned through `osv-scanner-custom.json` | Regex search backend |
 | abseil-cpp | FetchContent | RE2 dependency |
 | utf8proc | FetchContent | UTF-8 case-folding/diacritics decomposition |
 | GoogleTest/GoogleMock | FetchContent | Test suite |
 | libblkid, libudev | system `pkg_check_modules` (optional) | Mount labels, hotplug events |
 | linuxdeploy, linuxdeploy-plugin-qt, patchelf | downloaded at AppImage build time (`packaging/appimage/build-appimage.sh`) | AppImage packaging, not a runtime dependency |
+| CPack | part of CMake (`cmake/Packaging.cmake`) | `.rpm`/`.deb` packaging (`docs/adr/0018`) |
 
 ## Performance instrumentation
 

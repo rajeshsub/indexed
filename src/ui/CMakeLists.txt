@@ -99,10 +99,10 @@ target_link_libraries(indexed
 
 indexed_enable_warnings(indexed)
 
-install(TARGETS indexed DESTINATION bin)
+install(TARGETS indexed DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT gui)
 install(FILES ${CMAKE_SOURCE_DIR}/packaging/indexed.desktop
-        DESTINATION share/applications)
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications COMPONENT gui)
 install(FILES ${CMAKE_SOURCE_DIR}/packaging/metainfo/org.indexed.indexed.metainfo.xml
-        DESTINATION share/metainfo)
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo COMPONENT gui)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/packaging/icons/hicolor
-        DESTINATION share/icons)
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons COMPONENT gui)

@@ -51,6 +51,8 @@ add_library(indexed_core STATIC
     platform/Elevation.cpp
     platform/WalkBoundary.h
     platform/WalkBoundary.cpp
+    platform/HelperLocator.h
+    platform/HelperLocator.cpp
     settings/IniFile.h
     settings/IniFile.cpp
     settings/PathUtils.h
@@ -77,6 +79,10 @@ target_link_libraries(indexed_core
         absl::hash
         utf8proc
         PkgConfig::BLKID
+)
+
+target_compile_definitions(indexed_core PRIVATE
+    INDEXED_HELPER_INSTALL_PATH="${INDEXED_HELPER_PATH}"
 )
 
 indexed_enable_warnings(indexed_core)

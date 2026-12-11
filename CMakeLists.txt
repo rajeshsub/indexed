@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(indexed VERSION 0.5.0 LANGUAGES CXX)
+project(indexed VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,10 @@ endif()
 # after FetchContent, so third-party code isn't held to -Werror.
 include(FetchContent)
 
+# Every dependency is pinned to a full commit, since a tag can be moved.
+# tools/deps_inventory.py checks this and keeps osv-scanner-custom.json, the
+# list CI's dependency scan reads, in step with the pins below.
+
 # Several fetched third-party CMakeLists.txt files declare a cmake_minimum_required()
 # below what CMake 4.x still accepts (e.g. utf8proc). Allow those old policies to still
 # configure rather than hard-erroring; this only affects FetchContent'd sources, not ours.
@@ -33,7 +37,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 FetchContent_Declare(
     googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG        v1.14.0
+    GIT_TAG        f8d7d77c06936315286eb55f8de22cd23c188571 # v1.14.0
 )
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
@@ -41,7 +45,7 @@ FetchContent_MakeAvailable(googletest)
 FetchContent_Declare(
     absl
     GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
-    GIT_TAG        20240722.0
+    GIT_TAG        4447c7562e3bc702ade25105912dce503f0c4010 # 20240722.0
     # Our own code includes abseil headers (storage/IndexPool.h); SYSTEM keeps
     # them out of our -Wpedantic -Werror, which they don't satisfy.
     SYSTEM
@@ -52,7 +56,7 @@ FetchContent_MakeAvailable(absl)
 FetchContent_Declare(
     re2
     GIT_REPOSITORY https://github.com/google/re2.git
-    GIT_TAG        2024-03-01
+    GIT_TAG        2d866a3d0753f4f4fce93cccc6c59c4b052d7db4 # 2024-03-01
     # re2's install(EXPORT) fails when absl targets aren't exported; strip it.
     PATCH_COMMAND ${CMAKE_COMMAND} -P "${CMAKE_SOURCE_DIR}/cmake/patch_re2.cmake"
 )
@@ -62,7 +66,7 @@ FetchContent_MakeAvailable(re2)
 FetchContent_Declare(
     utf8proc
     GIT_REPOSITORY https://github.com/JuliaStrings/utf8proc.git
-    GIT_TAG        v2.9.0
+    GIT_TAG        34db3f7954e9298e89f42641ac78e0450f80a70d # v2.9.0
 )
 set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
@@ -76,7 +80,7 @@ if(BUILD_BENCHMARKS)
     FetchContent_Declare(
         benchmark
         GIT_REPOSITORY https://github.com/google/benchmark.git
-        GIT_TAG        v1.9.5
+        GIT_TAG        192ef10025eb2c4cdd392bc502f0c852196baa48 # v1.9.5
     )
     set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
     set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
@@ -91,6 +95,16 @@ pkg_check_modules(BLKID REQUIRED IMPORTED_TARGET blkid)
 # ---------- Strict warnings for our own targets ----------
 include(cmake/CompilerWarnings.cmake)
 
+# ---------- Install layout ----------
+# The root helper's installed path. The GUI looks for it there, and the polkit
+# policy names it (docs/adr/0018).
+include(GNUInstallDirs)
+set(INDEXED_HELPER_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/indexed/indexed-helper")
+# Folders made by install get 0755 whatever the builder's umask: a group-
+# writable /usr/libexec/indexed would make the GUI refuse the helper.
+set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
+    OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
 # ---------- Subdirectories ----------
 enable_testing()
 add_subdirectory(src/core)
@@ -100,6 +114,7 @@ add_subdirectory(tests)
 if(BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
 endif()
+include(cmake/Packaging.cmake)
 
 # ---------- Optional documentation ----------
 option(BUILD_DOCS "Build Doxygen documentation" OFF)

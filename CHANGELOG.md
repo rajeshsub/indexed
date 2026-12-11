@@ -5,6 +5,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+### Added
+- `.rpm` and `.deb` packages. They install `indexed` and its root helper, which
+  Index > Elevate for Full-System Access needs. Without one, Elevate says
+  what to install.
+- Each GitHub release carries its notes from this changelog.
+
+### Fixed
+- Elevate for Full-System Access works again. It looked for `indexed-helper`
+  on PATH, where nothing installed it, so it failed from the AppImage and
+  from a source build.
+- The index is saved readable only by you. After an elevated session, the
+  GUI's next save could leave names from other users' folders readable by
+  others.
+
+### Changed
+- The AppImage no longer contains the root helper, since root can't run a
+  program from inside a mounted AppImage. Install the package to elevate;
+  the AppImage then uses its helper.
+- Third-party libraries are pinned to exact commits, and the dependency scan
+  now checks them for known vulnerabilities.
+- The README says what the root helper reads and where its output goes.
+
+### Security
+- Elevate only runs a helper that root owns and nobody else can change, so
+  another program running as you can't swap it before you type the password.
+
 ## [0.5.0] - 2026-12-11
 
 ### Fixed

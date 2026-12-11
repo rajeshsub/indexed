@@ -94,9 +94,9 @@ The output utility is named **`indexed`**.
 | Hotplug detection | Poll `/proc/self/mountinfo` (portable) + optional **libudev** | Replaces `RegisterDeviceNotification`/`WM_DEVICECHANGE`. |
 | Trash | `QFile::moveToTrash` (freedesktop Trash spec) | Replaces Recycle Bin. |
 | Open / reveal file | `QDesktopServices::openUrl` (xdg-open) + D-Bus `org.freedesktop.FileManager1.ShowItems` | Replaces `ShellExecute` / `SHOpenFolderAndSelectItems`. |
-| Elevation | **polkit / `pkexec`**, session-lifetime helper (sole v0.1.0 path -- no setcap/systemd) | Replaces the Windows "run as administrator" model (§9). |
+| Elevation | **polkit / `pkexec`**, session-lifetime helper (sole v0.1.0 path -- no setcap/systemd) | Replaces the Windows "run as administrator" model (§9). The helper is installed root-owned by the `.rpm`/`.deb` packages (ADR-0018). |
 | Config storage | Hand-rolled INI in `core` (Qt-free); XDG paths | Keeps `core` free of Qt so tests and the helper don't need Qt. Mirrors winindex INI. |
-| Packaging | **AppImage** (+ `.desktop`, icon, AppStream metainfo) | Single portable binary, runs on any modern distro. Closest to winindex's portable ZIP. |
+| Packaging | **AppImage** (+ `.desktop`, icon, AppStream metainfo), plus **`.rpm`/`.deb`** via CPack | AppImage: single portable binary, runs on any modern distro. The packages carry the root helper (ADR-0018). |
 | CI | GitHub Actions on `ubuntu-latest` | Lint (clang-format), build debug/release, ctest, ASAN, coverage, AppImage on tags. |
 
 ### Hard architectural rule
@@ -494,8 +494,9 @@ follow-on ADR; it isn't designed here because AppImage is the only v0.1.0 packag
   whole-mount, `open_by_handle_at`) and `CAP_DAC_READ_SEARCH` (traverse/read all files).
 
 ### 9.2 Privilege delivery: pkexec-on-demand, session-lifetime helper
-- Elevated via **`pkexec indexed-helper`** (polkit policy
-  `packaging/polkit/org.indexed.helper.policy`). The helper runs as **root**.
+- Elevated via **`pkexec /usr/libexec/indexed/indexed-helper`** (polkit policy generated from
+  `packaging/polkit/org.indexed.helper.policy.in`). The helper runs as **root**, and the GUI
+  only runs one that root owns and nobody else can change (ADR-0018).
 - **Lifecycle:** the GUI launches the helper once -- at first privileged action (initial
   index build or enabling live monitoring), not at every action -- and it runs for the
   **lifetime of the GUI session**: it performs the initial scan-if-stale, then blocks
@@ -702,12 +703,11 @@ Create these so the repo mirrors winindex's professionalism:
 ### 14.2 Packaging -- AppImage
 - `packaging/appimage/build-appimage.sh` using **linuxdeploy** + `linuxdeploy-plugin-qt` to
   bundle Qt and produce `indexed-x86_64.AppImage`.
-- Include `indexed`, `indexed-helper`, `.desktop`, icon, AppStream `metainfo.xml`.
-- **Helper elevation inside AppImage:** ship the polkit policy and elevate via `pkexec`
-  (§9.2 -- this is the only delivery path for v0.1.0). The AppImage's first privileged action
-  prompts via polkit once per GUI session. A setcap-installed fast path for distro packages
-  is explicitly deferred (no packaging target for it exists yet); revisit as a follow-on ADR
-  if/when deb/rpm/AUR packaging is pursued.
+- Include `indexed`, `.desktop`, icon, AppStream `metainfo.xml`.
+- *(Amended 2026-12-11 by ADR-0018.)* The AppImage carries no helper: root can't run one from
+  inside a user's AppImage mount. The `.rpm` and `.deb` packages install it root-owned to
+  `/usr/libexec/indexed` with a matching polkit policy, and any `indexed` GUI, the AppImage
+  included, elevates through that installed helper.
 - `.desktop` file: `Name=indexed`, `Exec=indexed %f`, `Icon=indexed`, `Categories=Utility;System;FileTools;`,
   `Keywords=search;find;file;index;`.
 

@@ -139,3 +139,9 @@ while the GUI keeps `IndexSerializer::Load`/`Save`.
   file once it is replaced by rename.
 - A helper save failure is logged at ERROR, and a refused index load or settings read at
   WARNING, instead of being dropped silently.
+
+## Follow-up -- where the helper lives (2026-12-11)
+
+The helper is now installed root-owned by the `.rpm` and `.deb` packages, and the GUI
+runs pkexec on its full path; see `docs/adr/0018-helper-ships-in-native-packages.md`.
+The AppImage no longer carries the helper.

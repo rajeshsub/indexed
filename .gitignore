@@ -12,6 +12,7 @@ install/
 *.log
 docs/doxygen/
 compile_commands.json
+__pycache__/
 /packaging/appimage/tools/
 /packaging/appimage/AppDir/
 /packaging/appimage/*.AppImage

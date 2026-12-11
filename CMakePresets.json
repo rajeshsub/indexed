@@ -42,13 +42,26 @@
         "CMAKE_CXX_COMPILER": "g++",
         "ENABLE_ASAN": "ON"
       }
+    },
+    {
+      "name": "linux-gcc-package",
+      "displayName": "GCC Release for .rpm/.deb packages",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/package",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "CMAKE_SKIP_INSTALL_ALL_DEPENDENCY": "ON"
+      }
     }
   ],
   "buildPresets": [
     { "name": "linux-gcc-debug", "configurePreset": "linux-gcc-debug" },
     { "name": "linux-gcc-release", "configurePreset": "linux-gcc-release" },
     { "name": "linux-clang-release", "configurePreset": "linux-clang-release" },
-    { "name": "linux-asan", "configurePreset": "linux-asan" }
+    { "name": "linux-asan", "configurePreset": "linux-asan" },
+    { "name": "linux-gcc-package", "configurePreset": "linux-gcc-package" }
   ],
   "testPresets": [
     {

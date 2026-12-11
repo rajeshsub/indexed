@@ -22,6 +22,8 @@ add_executable(indexed_tests
     test_ReindexSchedule.cpp
     test_FanotifyMonitor.cpp
     test_Elevation.cpp
+    test_HelperLocator.cpp
+    test_HelperElevated.cpp
     test_MountEnumerator.cpp
     test_IniFile.cpp
     test_Settings.cpp
@@ -42,6 +44,11 @@ target_link_libraries(indexed_tests
 )
 
 indexed_enable_warnings(indexed_tests)
+target_compile_definitions(indexed_tests PRIVATE
+    INDEXED_POLICY_FILE="${CMAKE_BINARY_DIR}/src/helper/org.indexed.helper.policy"
+    INDEXED_HELPER_BINARY="$<TARGET_FILE:indexed-helper>"
+)
+add_dependencies(indexed_tests indexed-helper)
 
 # GCC 16 (verified: false positive is absent under -O0/debug, only appears at
 # -O2/-O3) misattributes a heap-vector temporary's destructor inside WaitFor's
@@ -56,6 +63,11 @@ set_source_files_properties(test_InotifyWatcher.cpp PROPERTIES
 
 include(GoogleTest)
 gtest_discover_tests(indexed_tests DISCOVERY_TIMEOUT 30)
+
+# tools/deps_inventory.py, which guards the dependency pins (docs/adr/0004).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME deps_inventory
+         COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 
 # ---------- QTest widget tests (headless via QT_QPA_PLATFORM=offscreen) ----------
 # Qt6 imported targets found by src/ui/CMakeLists.txt aren't visible across

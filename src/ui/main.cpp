@@ -7,6 +7,7 @@
 #include "indexer/InotifyWatchBudget.h"
 #include "indexer/InotifyWatcher.h"
 #include "indexer/WalkScanner.h"
+#include "platform/HelperLocator.h"
 #include "platform/MountEnumerator.h"
 #include "search/SearchEngine.h"
 #include "settings/Logger.h"
@@ -32,6 +33,18 @@ std::string HomeDir() {
     }
     const passwd* pw = getpwuid(getuid());
     return pw != nullptr ? pw->pw_dir : "/";
+}
+
+// pkexec on the installed helper, or nothing when either can't be trusted
+// (docs/adr/0018). Looked up on each Elevate, so installing the package while
+// indexed runs is picked up.
+QStringList HelperCommand() {
+    QStringList command;
+    for (const std::string& part : indexed::ElevationCommand(indexed::HelperInstallCandidates(),
+                                                             indexed::LstatOwnerLookup())) {
+        command << QString::fromStdString(part);
+    }
+    return command;
 }
 
 }  // namespace
@@ -94,8 +107,7 @@ int main(int argc, char* argv[]) {
         [watchBudget](const std::string&) -> std::unique_ptr<indexed::IChangeMonitor> {
             return std::make_unique<indexed::InotifyWatcher>(watchBudget);
         },
-        indexed::MainWindow::RunFileOperation, {"pkexec", "indexed-helper"}, dirs.indexPath,
-        dirs.logPath);
+        indexed::MainWindow::RunFileOperation, HelperCommand, dirs.indexPath, dirs.logPath);
     window.show();
 
     // Field evidence for docs/adr/0014: any UI-thread freeze over 250 ms is

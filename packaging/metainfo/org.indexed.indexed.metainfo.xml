@@ -38,6 +38,14 @@
   </provides>
 
   <releases>
+    <release version="0.6.0" date="2026-12-11">
+      <description>
+        <p>New .rpm and .deb packages install the root helper, so Elevate for Full-System
+        Access works again from a package, a source build or the AppImage. The index is now
+        saved readable only by you, and third-party libraries are pinned to exact commits
+        and checked for known vulnerabilities.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-11">
       <description>
         <p>Live updates no longer use up the system's inotify watch limit and keep sorting,

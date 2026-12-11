@@ -21,6 +21,7 @@
 #include "ui/SettingsDialog.h"
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,13 +47,15 @@ public:
     // All collaborators are owned by main.cpp and outlive the window.
     // idxFilePath/logPath come from PathUtils::ResolveDataDirs.
     // monitorFactory builds the GUI's own (unprivileged) live monitors;
-    // fileOperationRunner performs Move to Trash / Delete; helperCommand is
-    // the program + arguments that start the elevated helper. The last three
+    // fileOperationRunner performs Move to Trash / Delete; helperCommand gives
+    // the program + arguments that start the elevated helper, or an empty list
+    // when no installed helper can be trusted (docs/adr/0018). The last three
     // are injectable so tests can drive the real window without inotify, the
     // user's Trash, or pkexec.
+    using HelperCommandSource = std::function<QStringList()>;
     MainWindow(Settings& settings, IndexStore& store, ISearchEngine& engine,
                IFileSystemScanner& scanner, ChangeMonitorFactory monitorFactory,
-               FileOperationRunner fileOperationRunner, QStringList helperCommand,
+               FileOperationRunner fileOperationRunner, HelperCommandSource helperCommand,
                std::string idxFilePath, std::string logPath, QWidget* parent = nullptr);
 
     // Default FileOperationRunner: QFile::moveToTrash / std::filesystem::remove.
@@ -113,8 +116,9 @@ private:
     void OnIndexStatus(const IndexerStatus& status);
     void OnIndexChanged(const IndexChange& change);
 
-    // "Elevate for full-system access" (Index menu): launches
-    // `pkexec indexed-helper` (indexed-plan.md §9.2). Once elevated, the GUI
+    // "Elevate for full-system access" (Index menu): runs pkexec on the
+    // installed helper (indexed-plan.md §9.2, docs/adr/0018), or explains that
+    // full-system access needs the package when none is installed. Once elevated, the GUI
     // stops scanning/monitoring itself and instead watches the helper's
     // indexed.idx/indexed.status files for updates, per §7.7 -- Settings
     // changes and Rebuild Index Now become SIGHUP/SIGUSR1 to the helper
@@ -137,7 +141,7 @@ private:
     IFileSystemScanner& scanner_;
     ChangeMonitorFactory monitorFactory_;
     FileOperationRunner fileOperationRunner_;
-    QStringList helperCommand_;
+    HelperCommandSource helperCommand_;
     std::string idxFilePath_;
     std::string logPath_;
     std::string statusFilePath_;
