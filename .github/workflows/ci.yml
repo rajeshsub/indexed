@@ -1,11 +1,12 @@
 name: CI
 
+# Started by hand, to save Actions minutes: "Run workflow" on the Actions
+# page, or `gh workflow run ci.yml --ref <branch>`.
+# A version tag still starts it, since pushing one is a decision to release.
 on:
+  workflow_dispatch:
   push:
-    branches: [ main ]
     tags: [ "v*" ]
-  pull_request:
-    branches: [ main ]
 
 # Every job runs on a pinned Ubuntu release, not ubuntu-latest: the pinned
 # apt versions below (cppcheck) exist only in that release, and ubuntu-latest
@@ -96,7 +97,7 @@ jobs:
       # root <testsuite time="..."> is CTest's own aggregate timing -- no
       # hand-rolled stopwatching.
       - name: Convert test-suite timing to benchmark JSON
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         run: |
           mkdir -p benchmark-results
           python3 -c "
@@ -108,7 +109,7 @@ jobs:
           "
 
       - name: Cache test-suite timing history
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ./benchmark-history
@@ -116,7 +117,7 @@ jobs:
           restore-keys: benchmark-history-testsuite-
 
       - name: Track test-suite duration trend
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         uses: benchmark-action/github-action-benchmark@52576c92bccf6ac60c8223ec7eb2565637cae9ba # v1.22.1
         with:
           name: Test Suite Duration
@@ -173,7 +174,7 @@ jobs:
     needs: lint
     # Trend-tracking only makes sense against main's history; PR branches
     # would pollute the cached series with throwaway data (docs/adr/0011).
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
