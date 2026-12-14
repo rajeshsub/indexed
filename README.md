@@ -272,7 +272,7 @@ cmake --build --preset linux-gcc-release --target bench_SearchEngine bench_WalkS
 ./build/release/benchmarks/bench_WalkScanner
 ```
 
-CI tracks both, plus test-suite duration, as trend charts on every push to `main`.
+CI tracks both, plus test-suite duration, as trend charts on every run on `main`.
 
 ### Building the packages
 
