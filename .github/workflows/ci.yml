@@ -1,10 +1,13 @@
 name: CI
 
 # Started by hand, to save Actions minutes: "Run workflow" on the Actions
-# page, or `gh workflow run ci.yml --ref <branch>`.
+# page, or `gh workflow run ci.yml --ref <branch>`. That runs everything.
 # A version tag still starts it, since pushing one is a decision to release.
+# Once a week it runs by itself, if main changed since it last passed.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "41 17 * * 0"
   push:
     tags: [ "v*" ]
 
@@ -12,7 +15,35 @@ on:
 # apt versions below (cppcheck) exist only in that release, and ubuntu-latest
 # moving to 26.04 broke the lint job.
 jobs:
+  # What the weekly run has to do. A run started by hand tests everything. The weekly one skips
+  # files that have passed on main: the same git tree, whatever its commit. A branch's run doesn't
+  # count, because it leaves the benchmarks out. When GitHub can't answer, everything runs.
+  scope:
+    name: Look for changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # to list the earlier runs
+    outputs:
+      run: ${{ steps.tested.outputs.run }}
+    steps:
+      - id: tested
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.tree.sha)" || tree=unknown
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=50" \
+            --jq '.workflow_runs[] | select(.event != "pull_request" and .head_branch == "main") | .head_commit.tree_id // empty')" || passed=""
+          if [ -n "$tree" ] && grep -qxF "$tree" <<<"$passed"; then
+            echo "These files have passed already: nothing to test."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -38,6 +69,8 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
   dependency-scan:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.run != 'false' }}
     permissions:
       contents: read
       security-events: write
@@ -75,7 +108,7 @@ jobs:
 
       - name: Run Tests
         working-directory: build/debug
-        run: ctest --output-on-failure --output-junit ctest-results.xml
+        run: ctest --output-on-failure --parallel "$(nproc)" --output-junit ctest-results.xml
 
       # The root helper run as root (docs/adr/0018): fanotify on the runner's
       # ext4 disk, and the inotify fallback on a btrfs subvolume in a loop
@@ -157,7 +190,7 @@ jobs:
 
       - name: Run Tests
         working-directory: build/release
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure --parallel "$(nproc)"
 
       - name: Generate coverage report
         run: |
@@ -377,7 +410,7 @@ jobs:
         working-directory: build/asan
         env:
           ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1"
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure --parallel "$(nproc)"
 
   # .rpm and .deb packages with the root helper (docs/adr/0018). Each is
   # built on its own distribution, installed, and checked.

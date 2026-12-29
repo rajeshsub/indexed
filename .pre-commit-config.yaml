@@ -48,4 +48,4 @@ repos:
         entry: scripts/run-tests.sh
         stages: [pre-push]
         pass_filenames: false
-        always_run: true
+        always_run: true  # the script itself skips a push of documents alone

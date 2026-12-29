@@ -117,6 +117,6 @@ Qt-dependent code.
 `benchmarks/` (Google Benchmark, `docs/adr/0011`), built only with `-DBUILD_BENCHMARKS=ON`:
 `bench_SearchEngine` (substring/token/regex search modes over a synthetic `IndexPool`) and
 `bench_WalkScanner` (directory-walk scan over a synthetic on-disk tree). CI's `benchmarks`
-job runs both plus test-suite wall-clock duration on every push to `main`, tracked as
+job runs both plus test-suite wall-clock duration on every CI run on `main`, tracked as
 trend charts via `benchmark-action/github-action-benchmark` (cached history, no gh-pages
 write needed).

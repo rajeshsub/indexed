@@ -75,13 +75,17 @@ add_test(NAME deps_inventory
 # Q_OBJECT/slots, so AUTOMOC is enabled per target.
 find_package(Qt6 REQUIRED COMPONENTS Test)
 
-function(indexed_add_qtest name)
+function(indexed_add_qtest_executable name)
     add_executable(${name} ${name}.cpp)
     set_target_properties(${name} PROPERTIES AUTOMOC ON)
     target_link_libraries(${name} PRIVATE indexed_ui_widgets Qt6::Test)
+    indexed_enable_warnings(${name})
+endfunction()
+
+function(indexed_add_qtest name)
+    indexed_add_qtest_executable(${name})
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-    indexed_enable_warnings(${name})
 endfunction()
 
 indexed_add_qtest(test_ResultModel)
@@ -94,5 +98,28 @@ indexed_add_qtest(test_IndexFileWatcher)
 indexed_add_qtest(test_UiStallDetector)
 indexed_add_qtest(test_AppIdentity)
 target_compile_definitions(test_AppIdentity PRIVATE INDEXED_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-indexed_add_qtest(test_MainWindow)
-set_tests_properties(test_MainWindow PROPERTIES TIMEOUT 600)
+
+# test_MainWindow takes longest by far, so each of its test functions is a ctest test of its own
+# and they run side by side (ctest --parallel). The names are read from the source, so a new
+# function needs nothing here.
+indexed_add_qtest_executable(test_MainWindow)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS test_MainWindow.cpp)
+file(READ test_MainWindow.cpp main_window_source)
+string(REGEX MATCHALL "private slots:" main_window_sections "${main_window_source}")
+list(LENGTH main_window_sections main_window_section_count)
+string(REGEX MATCH "private slots:[^}]*private:" main_window_slots "${main_window_source}")
+string(REGEX MATCHALL "void [A-Za-z0-9_]+\\(\\)" main_window_tests "${main_window_slots}")
+if(NOT main_window_section_count EQUAL 1 OR NOT main_window_tests)
+    message(FATAL_ERROR "test_MainWindow.cpp needs exactly one `private slots:` section, followed by `private:`")
+endif()
+foreach(declaration IN LISTS main_window_tests)
+    string(REGEX REPLACE "void (.*)\\(\\)" "\\1" function "${declaration}")
+    if(function MATCHES "^(init|cleanup|initTestCase|cleanupTestCase)$")
+        continue()
+    endif()
+    add_test(NAME test_MainWindow.${function} COMMAND test_MainWindow ${function})
+    set_tests_properties(test_MainWindow.${function} PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 600)
+endforeach()
+# It times the UI thread, so nothing may run beside it.
+set_tests_properties(test_MainWindow.uiNeverBlocksForMoreThan100Ms PROPERTIES RUN_SERIAL TRUE)
