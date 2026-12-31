@@ -46,30 +46,63 @@ TEST(IsSelfInflictedGap, ZeroWallTimeIsSelfInflictedByDefinition) {
     EXPECT_TRUE(IsSelfInflictedGap(0, 0));
 }
 
-// Integration check with the real GapProbe (no Qt involved: Poll() only
-// needs POSIX clocks): a genuine busy-loop on the watched thread must still
-// be caught, proving the CI-noise fix in IsSelfInflictedGap didn't also
-// swallow real blocking. Polled from a plain loop, exactly like
-// tests/test_MainWindow.cpp's PumpUntil polls it between event-loop turns.
-TEST(GapProbe, CatchesAGenuineBlockOnTheWatchedThread) {
-    GapProbe probe;
-    probe.Start();
+namespace {
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    int spin = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        spin = spin + 1;
-    }
-    EXPECT_GT(spin, 0);
+ThreadTimePoint g_now;
 
-    const int64_t blockedMs = probe.Stop();
-    EXPECT_GE(blockedMs, 150);
-    EXPECT_LT(probe.MaxDescheduledMs(), 50);
+ThreadTimePoint FakeThreadTime() {
+    return g_now;
 }
 
-// A genuinely idle watched thread (sleeping, i.e. not scheduled) must be
-// reported as descheduled time, not blocked time -- this is the case that
-// was previously misclassified and caused the CI flake.
+void Advance(int64_t wallMs, int64_t cpuMs) {
+    g_now.wallNs += wallMs * 1'000'000;
+    g_now.cpuNs += cpuMs * 1'000'000;
+}
+
+}  // namespace
+
+// The probe with a clock set by the test: a thread that ran through the whole
+// stretch blocked its event loop, proving the CI-noise fix in
+// IsSelfInflictedGap didn't also swallow real blocking.
+TEST(GapProbe, CatchesAGenuineBlockOnTheWatchedThread) {
+    GapProbe probe(FakeThreadTime);
+    probe.Start();
+    Advance(/*wallMs=*/5, /*cpuMs=*/5);
+    probe.Poll();
+    Advance(200, 190);
+
+    EXPECT_EQ(probe.Stop(), 200);
+    EXPECT_EQ(probe.MaxDescheduledMs(), 0);
+}
+
+// A stretch the thread mostly didn't run in is descheduled time, not blocked
+// time: the case that was once misclassified and caused the CI flake.
+TEST(GapProbe, AStretchWithoutTheCpuIsReportedAsDescheduledNotBlocked) {
+    GapProbe probe(FakeThreadTime);
+    probe.Start();
+    Advance(/*wallMs=*/200, /*cpuMs=*/1);
+    probe.Poll();
+    Advance(5, 5);
+
+    EXPECT_EQ(probe.Stop(), 5);
+    EXPECT_EQ(probe.MaxDescheduledMs(), 200);
+}
+
+// The real clocks: a busy thread's CPU time grows, and never by more than the
+// wall-clock time. Waits for the CPU time itself, so a machine that gives the
+// thread little of it only takes longer.
+TEST(NowThreadTime, CountsCpuTimeWhileTheThreadRuns) {
+    constexpr int64_t kBusyNs = 50'000'000;
+    const ThreadTimePoint start = NowThreadTime();
+    ThreadTimePoint now = start;
+    while (now.cpuNs - start.cpuNs < kBusyNs) {
+        now = NowThreadTime();
+    }
+    // The two clocks are read one after the other.
+    EXPECT_GE(now.wallNs - start.wallNs, kBusyNs - 1'000'000);
+}
+
+// A sleeping thread is reported as descheduled time by the real probe too.
 TEST(GapProbe, SleepingIsReportedAsDescheduledNotBlocked) {
     GapProbe probe;
     probe.Start();
@@ -77,7 +110,6 @@ TEST(GapProbe, SleepingIsReportedAsDescheduledNotBlocked) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     probe.Poll();
 
-    const int64_t blockedMs = probe.Stop();
-    EXPECT_LT(blockedMs, 50);
     EXPECT_GE(probe.MaxDescheduledMs(), 150);
+    EXPECT_LT(probe.Stop(), 50);
 }
