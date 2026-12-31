@@ -76,8 +76,8 @@ public:
     // pass a deliberately colliding one to exercise the collision list.
     explicit IndexPool(PathHash pathHash) : pathHash_(pathHash) {}
 
-    // Appends entry to the pools; entries are never physically removed
-    // (offsets must stay stable), see MarkDeleted for removal. A live entry
+    // Appends entry to the pools. Removal only marks an entry (MarkDeleted);
+    // WithoutDeleted copies the rest. A live entry
     // already at the same path is marked deleted: the newest one wins.
     void AddEntry(const FileEntry& entry);
 
@@ -87,7 +87,12 @@ public:
     EntryView GetEntry(size_t index) const;
 
     void MarkDeleted(size_t index);
+    // Marks every live entry at one of `folders` or beneath it as deleted.
+    void MarkDeletedUnder(const std::vector<std::string>& folders);
     bool IsDeleted(size_t index) const;
+    size_t DeletedCount() const;
+    // A copy holding only the live entries, in the same order.
+    IndexPool WithoutDeleted() const;
 
     // The live (not deleted) entry at exactly `path`, if any. Constant time
     // through an in-memory path index (docs/adr/0016-in-memory-path-index.md):
@@ -99,12 +104,18 @@ public:
     const std::vector<char>& PathPool() const;
     const std::vector<char>& NameLowerPool() const;
 
+    // About how much memory LoadFromPathPool would take at its peak, to refuse
+    // a file whose contents unpack into far more than their own size.
+    static uint64_t MemoryToLoad(const std::vector<EntryMeta>& meta,
+                                 const std::vector<char>& pathPool);
+
     // Reconstructs a pool from serialized meta + pathPool (as IndexSerializer::Load
     // does), rebuilding nameLowerPool since it is never persisted on disk.
     static IndexPool LoadFromPathPool(std::vector<EntryMeta> meta, std::vector<char> pathPool);
 
 private:
     std::vector<EntryMeta> meta_;
+    size_t deletedCount_ = 0;
     std::vector<char> nameLowerPool_;
     std::vector<char> pathPool_;
 

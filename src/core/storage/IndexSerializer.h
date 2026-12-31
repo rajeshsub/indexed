@@ -40,8 +40,13 @@ public:
     // Reads filepath and validates magic/version/CRC-32. On any mismatch, truncation,
     // or I/O failure (including a missing file) returns a LoadResult with
     // success = false rather than throwing -- the caller (M3's Indexer) is responsible
-    // for triggering a rebuild when that happens.
+    // for triggering a rebuild when that happens. The same for a file that would take over
+    // half of this machine's memory to load (or over `maxMemoryBytes`).
     static LoadResult Load(const std::string& filepath);
+    static LoadResult Load(const std::string& filepath, uint64_t maxMemoryBytes);
+
+private:
+    static LoadResult LoadChecked(const std::string& filepath, uint64_t maxMemoryBytes);
 };
 
 }  // namespace indexed

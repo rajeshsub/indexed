@@ -38,6 +38,14 @@
   </provides>
 
   <releases>
+    <release version="0.7.0" date="2026-12-31">
+      <description>
+        <p>The root helper now stops when you close indexed, and follows Settings changes and
+        rebuilds while elevated. A folder you exclude leaves the results at once, memory no
+        longer grows as other programs create and delete files, and hidden characters in file
+        names are shown. Scanning and deleting don't follow a folder replaced by a link.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-11">
       <description>
         <p>New .rpm and .deb packages install the root helper, so Elevate for Full-System

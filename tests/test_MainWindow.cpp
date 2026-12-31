@@ -24,6 +24,7 @@
 #include "GapProbe.h"
 #include "indexer/IFileSystemScanner.h"
 #include "indexer/StatusFile.h"
+#include "platform/HelperControl.h"
 #include "search/SearchEngine.h"
 #include "settings/PathUtils.h"
 #include "settings/Settings.h"
@@ -156,13 +157,21 @@ public:
 // polled every iteration -- this is the only place GapProbe gets sampled
 // from, since it must be sampled from the thread it watches (see
 // GapProbe.h), and this loop already runs on the UI thread between every
-// processEvents() turn.
+// processEvents() turn. The limit only tells a wait from a hang, so it is
+// longer under AddressSanitizer: there a scan of 1M entries has taken over a
+// minute on a slow CI machine.
+#ifdef __SANITIZE_ADDRESS__
+constexpr int kWaitScale = 4;
+#else
+constexpr int kWaitScale = 1;
+#endif
+
 bool PumpUntil(const std::function<bool()>& done, int timeoutMs = 60000,
                GapProbe* probe = nullptr) {
     QElapsedTimer timer;
     timer.start();
     while (!done()) {
-        if (timer.elapsed() > timeoutMs) {
+        if (timer.elapsed() > static_cast<qint64>(timeoutMs) * kWaitScale) {
             return false;
         }
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
@@ -255,6 +264,9 @@ private slots:
     void decliningElevationReturnsToLocalIndexing();
     void elevatingWithoutAnInstalledHelperExplainsAndRunsNothing();
     void aSettingsChangeSentToAHelperThatExitsIsNotLost();
+    void theHelperIsToldThroughItsInputAndStopsWithTheWindow();
+    void deletingRefusesAFolderReplacedByALink();
+    void trashRefusesANameItCantStore();
     void elevatingDuringTheFirstScanKeepsSearchDisabledUntilAnIndexArrives();
     void trashAndDeleteShowRowsAsPendingThenRemoveThem();
     void automaticReindexRunsWhileOpenWithSearchEnabled();
@@ -266,8 +278,9 @@ private slots:
     void uiNeverBlocksForMoreThan100Ms();
 
 private:
+    // `cat` stands in for the helper: it too runs until its input closes.
     std::unique_ptr<MainWindow> MakeWindow(FileOperationRunner runner,
-                                           QStringList helperCommand = {"sleep", "60"},
+                                           QStringList helperCommand = {"cat"},
                                            ChangeMonitorFactory monitorFactory = nullptr);
     SearchLineEdit* SearchBox(MainWindow& window) { return window.findChild<SearchLineEdit*>(); }
     ResultModel* Model(MainWindow& window) {
@@ -536,19 +549,86 @@ void TestMainWindow::elevatingWithoutAnInstalledHelperExplainsAndRunsNothing() {
     box->close();
 }
 
-// Review finding: pkexec starts before its password prompt, so a Settings
-// change can be signalled to a "helper" that then exits without applying
-// it. Returning to local indexing must apply it (full rebuild), not reload
-// the old index.
-void TestMainWindow::aSettingsChangeSentToAHelperThatExitsIsNotLost() {
-    auto window = MakeWindow(MainWindow::RunFileOperation, QStringList{"sleep", "5"});
+// The window can't signal a root process, so it writes to the helper's input
+// (docs/adr/0019). Closing the window closes that input, which ends the
+// helper; before, it kept running as root.
+void TestMainWindow::theHelperIsToldThroughItsInputAndStopsWithTheWindow() {
+    const std::string record = dir_ + "/helper-input";
+    auto window = MakeWindow(
+        MainWindow::RunFileOperation,
+        QStringList{"sh", "-c", "trap '' HUP USR1 TERM; cat > \"$0\"; echo end >> \"$0\"",
+                    QString::fromStdString(record)});
     window->StartIndexing(false);
     QVERIFY(WaitForSearchReady(*window));
     QAction* elevate = window->findChild<QAction*>("elevateAction");
     elevate->trigger();
     QVERIFY(PumpUntil([&]() { return !elevate->isEnabled(); }, 5000));
 
-    window->ApplySettings(SettingsWithRoots({kRoot, kExtraRoot}));  // SIGHUP ends `sleep`
+    window->ApplySettings(SettingsWithRoots({kRoot}));
+    for (QAction* action : window->findChildren<QAction*>()) {
+        if (action->text() == "Rebuild Index Now") {
+            action->trigger();
+        }
+    }
+    const auto recorded = [&]() {
+        std::ifstream in(record);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string commands = HelperCommandLine(HelperCommand::ReloadSettings) +
+                                 HelperCommandLine(HelperCommand::Reindex);
+    QVERIFY(PumpUntil([&]() { return recorded() == commands; }, 5000));
+
+    window.reset();
+    QCOMPARE(recorded(), commands + "end\n");
+    fs::remove(record);
+}
+
+void TestMainWindow::deletingRefusesAFolderReplacedByALink() {
+    const std::string base = dir_ + "/swap";
+    fs::create_directories(base + "/other");
+    std::ofstream(base + "/other/f.txt") << "x";
+    fs::create_directory_symlink(base + "/other", base + "/indexed");
+
+    for (const auto type :
+         {FileOperation::Type::DeletePermanently, FileOperation::Type::MoveToTrash}) {
+        QVERIFY(MainWindow::RunFileOperation({type, base + "/indexed/f.txt"}).has_value());
+        QVERIFY(fs::exists(base + "/other/f.txt"));
+    }
+    fs::remove_all(base);
+}
+
+// "caf\xE9.txt" isn't UTF-8: as text it becomes the name of the other file.
+void TestMainWindow::trashRefusesANameItCantStore() {
+    const std::string base = dir_ + "/names";
+    fs::create_directories(base);
+    std::ofstream(base + "/caf\xE9.txt") << "x";
+    std::ofstream(base + "/caf\uFFFD.txt") << "x";
+
+    QVERIFY(MainWindow::RunFileOperation({FileOperation::Type::MoveToTrash, base + "/caf\xE9.txt"})
+                .has_value());
+    QVERIFY(fs::exists(base + "/caf\xE9.txt"));
+    QVERIFY(fs::exists(base + "/caf\uFFFD.txt"));
+    QVERIFY(!MainWindow::RunFileOperation(
+                 {FileOperation::Type::DeletePermanently, base + "/caf\xE9.txt"})
+                 .has_value());
+    QVERIFY(!fs::exists(base + "/caf\xE9.txt"));
+    QVERIFY(fs::exists(base + "/caf\uFFFD.txt"));
+    fs::remove_all(base);
+}
+
+// Review finding: pkexec starts before its password prompt, so a Settings
+// change can be sent to a "helper" that then exits without applying
+// it. Returning to local indexing must apply it (full rebuild), not reload
+// the old index.
+void TestMainWindow::aSettingsChangeSentToAHelperThatExitsIsNotLost() {
+    auto window = MakeWindow(MainWindow::RunFileOperation, QStringList{"head", "-n1"});
+    window->StartIndexing(false);
+    QVERIFY(WaitForSearchReady(*window));
+    QAction* elevate = window->findChild<QAction*>("elevateAction");
+    elevate->trigger();
+    QVERIFY(PumpUntil([&]() { return !elevate->isEnabled(); }, 5000));
+
+    window->ApplySettings(SettingsWithRoots({kRoot, kExtraRoot}));  // one line ends `head`
 
     QVERIFY(PumpUntil([&]() { return elevate->isEnabled(); }, 10000));
     QVERIFY(PumpUntil(
@@ -686,7 +766,7 @@ void TestMainWindow::automaticReindexIsLeftToTheHelperWhenElevated() {
 
 // G7
 void TestMainWindow::partialLiveCoverageIsShownInTheIndexStatus() {
-    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"},
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"cat"},
                              [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
                                  return std::make_unique<PartialCoverageMonitor>();
                              });
@@ -702,7 +782,7 @@ void TestMainWindow::partialLiveCoverageIsShownInTheIndexStatus() {
 // index status, and its WatchingForChanges status (which carries no file
 // count) no longer turns the summary into "0 files".
 void TestMainWindow::helperLiveCoverageIsShownInsteadOfAZeroCount() {
-    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"});
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"cat"});
     window->StartIndexing(false);
     QVERIFY(WaitForSearchReady(*window));
     window->findChild<QAction*>("elevateAction")->trigger();
@@ -744,7 +824,7 @@ void TestMainWindow::helperLiveCoverageIsShownInsteadOfAZeroCount() {
 // monitoring can't overwrite what the helper reports.
 void TestMainWindow::localStatusesAreIgnoredWhileElevated() {
     g_stopReportSent.store(false);
-    auto window = MakeWindow(MainWindow::RunFileOperation, {"sleep", "60"},
+    auto window = MakeWindow(MainWindow::RunFileOperation, {"cat"},
                              [](const std::string&) -> std::unique_ptr<IChangeMonitor> {
                                  return std::make_unique<ReportsWhenStoppedMonitor>();
                              });

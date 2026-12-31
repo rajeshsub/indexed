@@ -9,6 +9,7 @@
 
 #include "indexer/IndexService.h"
 #include "indexer/Indexer.h"
+#include "platform/HelperControl.h"
 #include "platform/MountEnumerator.h"
 #include "search/ISearchEngine.h"
 #include "settings/Settings.h"
@@ -58,7 +59,9 @@ public:
                FileOperationRunner fileOperationRunner, HelperCommandSource helperCommand,
                std::string idxFilePath, std::string logPath, QWidget* parent = nullptr);
 
-    // Default FileOperationRunner: QFile::moveToTrash / std::filesystem::remove.
+    // Default FileOperationRunner: QFile::moveToTrash / RemovePermanently, refusing
+    // a file whose folder was replaced by a link since it was indexed
+    // (docs/adr/0002).
     static std::optional<std::string> RunFileOperation(const FileOperation& operation);
     ~MainWindow() override;
 
@@ -81,7 +84,7 @@ private:
     void WireResultActions();
     void OpenPath(const QString& path);
     void OnOpenPathChecked(const QString& path, bool exists);
-    // Rebuild Index Now: local rebuild, or SIGUSR1 to the helper when elevated.
+    // Rebuild Index Now: local rebuild, or a request to the helper when elevated.
     void RebuildIndex();
     void RevealPath(const QString& path);
     void TrashPaths(const QStringList& paths);
@@ -121,12 +124,12 @@ private:
     // full-system access needs the package when none is installed. Once elevated, the GUI
     // stops scanning/monitoring itself and instead watches the helper's
     // indexed.idx/indexed.status files for updates, per §7.7 -- Settings
-    // changes and Rebuild Index Now become SIGHUP/SIGUSR1 to the helper
-    // instead of local Indexer calls (§9.3).
+    // changes and Rebuild Index Now become commands on the helper's
+    // standard input instead of local Indexer calls (docs/adr/0019).
     void ElevateForFullAccess();
     void OnHelperStarted();
     void OnHelperFinished();
-    void SendSignalToHelper(int signal);
+    void SendToHelper(HelperCommand command);
     void OnHelperFileChanged(const QString& path);
     void UpdateStatusFromHelperFile();
 
@@ -171,7 +174,7 @@ private:
     // Live monitoring coverage, from the latest WatchingForChanges status.
     bool liveCoverageComplete_ = true;
     uint64_t watchedDirectories_ = 0;
-    // Set when a Settings change or rebuild is signalled to the helper, which
+    // Set when a Settings change or rebuild is sent to the helper, which
     // may exit without applying it (see OnHelperFinished).
     bool helperMayHaveMissedRequest_ = false;
     // The query a pending RefreshVisibleResults re-ran, so its ResultsReady

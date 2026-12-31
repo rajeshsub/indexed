@@ -132,7 +132,8 @@ Available from the menu bar (First-Run dialog shows the same fields on first lau
   rebuilt in the background, and search keeps working on the current index meanwhile.
   "Manual only" never rebuilds on its own (Index > Rebuild Index Now does)
 - **Excluded folders** -- pseudo-filesystems, container storage, and Flatpak data are
-  excluded by default; add/remove your own
+  excluded by default; add/remove your own. A folder you add leaves the results at once;
+  removing one rebuilds the index
 - **Portable mode** -- place an `indexed.conf` next to the executable to keep all data
   (index, settings, logs) in that directory instead of `$XDG_*`
 
@@ -153,6 +154,10 @@ Available from the menu bar (First-Run dialog shows the same fields on first lau
 | `Delete` | Move to Trash |
 | `Shift+Delete` | Delete permanently (asks first) |
 
+Characters in a file name that don't show, or that reorder the text around them, appear as
+symbols or as `[U+202E]`. Trash and Delete refuse a file whose folder was replaced by a link
+since it was indexed, and the Trash can't take a name that isn't valid UTF-8.
+
 Drag a result onto a file manager to copy it there. `Ctrl+X` and drag-copy
 follow the freedesktop `text/uri-list` and `x-special/gnome-copied-files`
 conventions understood by Nautilus, Nemo, Caja, and Thunar; Dolphin pastes a
@@ -162,8 +167,9 @@ copy in every case.
 
 Full-system live monitoring uses `fanotify`, which requires root. **Index > Elevate for
 Full-System Access** asks for an administrator password through polkit and runs
-`indexed-helper` as root until you close `indexed` (see
-`docs/adr/0008-privileged-helper-and-elevation.md`). Without elevation, `indexed` still
+`indexed-helper` as root until you close `indexed`, or it stops for any other reason (see
+`docs/adr/0008-privileged-helper-and-elevation.md` and
+`docs/adr/0019-helper-controlled-through-its-input.md`). Without elevation, `indexed` still
 works fully, falling back to unprivileged `inotify` watches per indexed root.
 
 What runs as root, and what it can see:
@@ -296,8 +302,8 @@ packaging/appimage/build-appimage.sh
 ```
 
 Configures/builds a release tree if needed, then uses **linuxdeploy** +
-**linuxdeploy-plugin-qt** (fetched on first run, cached under
-`packaging/appimage/tools/`) to produce `packaging/appimage/indexed-x86_64.AppImage`.
+**linuxdeploy-plugin-qt** (fetched on first run at pinned versions, checked against their
+SHA-256, and cached under `packaging/appimage/tools/`) to produce `packaging/appimage/indexed-x86_64.AppImage`.
 
 ---
 

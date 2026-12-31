@@ -5,6 +5,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+### Fixed
+- The root helper stops when you close `indexed`. It used to keep running as
+  root until the machine shut down. If you elevated with 0.6.0 or earlier,
+  restart the computer once after updating.
+- Settings changes and Rebuild Index Now work while elevated.
+- A folder you exclude leaves the results at once, and one you stop excluding
+  comes back. Both used to wait for the next rebuild.
+- Memory no longer grows while other programs create and delete many files.
+- Open, Copy, Cut and Delete act on the right file when its name isn't valid
+  UTF-8. Move to Trash refuses such a name and says why.
+
+### Changed
+- Characters in file names that don't show or that reorder the text around
+  them are made visible.
+- The release tools are pinned to exact versions and checksums, and a release
+  waits for the dependency scan.
+
+### Security
+- Scanning and deleting no longer follow a folder that was replaced by a link
+  after it was indexed.
+- The root helper refuses settings and index files built to use up memory, and
+  opens only folders and regular files as roots.
+- The programs in the `.rpm` have the same compiler hardening as those in the
+  `.deb`.
+- abseil is updated to 20240722.2 (CVE-2025-0838).
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

@@ -3,7 +3,8 @@
 // "Elevate for full-system access" action; never launched directly by a
 // user. Runs as root for the duration of the GUI session: performs the
 // initial (or forced) scan, then holds live monitoring (fanotify preferred,
-// inotify fallback) until SIGTERM.
+// inotify fallback) until the GUI closes the pipe on standard input
+// (docs/adr/0019) or it is told to terminate.
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -19,9 +20,11 @@
 #include "indexer/StatusFile.h"
 #include "indexer/WalkScanner.h"
 #include "platform/Elevation.h"
+#include "platform/HelperControl.h"
 #include "settings/HelperSettings.h"
 #include "settings/Logger.h"
 #include "settings/PathUtils.h"
+#include "settings/RootsDiff.h"
 #include "settings/Settings.h"
 #include "storage/IndexSerializer.h"
 #include "storage/IndexStore.h"
@@ -42,36 +45,45 @@ namespace {
 
 using namespace indexed;
 
-// Signal handlers only touch async-signal-safe atomics; all real work
-// happens on the main loop that polls these flags (indexed-plan.md §9.3).
+// Set by the control thread and the signal handler; all real work happens on
+// the main loop that polls these flags.
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_reloadSettings{false};
 std::atomic<bool> g_reindexNow{false};
+// Cancels a running scan: to stop, or because the settings it uses changed.
+std::atomic<bool> g_cancelScan{false};
 
-extern "C" void HandleSignal(int sig) {
-    switch (sig) {
-        case SIGTERM:
-            g_stop.store(true);
-            break;
-        case SIGHUP:
-            g_reloadSettings.store(true);
-            break;
-        case SIGUSR1:
-            g_reindexNow.store(true);
-            break;
-        default:
-            break;
+extern "C" void HandleStopSignal(int /*sig*/) {
+    g_stop.store(true);  // lock-free, so async-signal-safe
+    g_cancelScan.store(true);
+}
+
+// For the system shutting down, or an administrator. The GUI can't send
+// these: it runs unprivileged, and this process doesn't.
+void InstallSignalHandlers() {
+    struct sigaction sa{};
+    sa.sa_handler = HandleStopSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    for (const int sig : {SIGTERM, SIGINT, SIGHUP}) {
+        sigaction(sig, &sa, nullptr);
     }
 }
 
-void InstallSignalHandlers() {
-    struct sigaction sa{};
-    sa.sa_handler = HandleSignal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGTERM, &sa, nullptr);
-    sigaction(SIGHUP, &sa, nullptr);
-    sigaction(SIGUSR1, &sa, nullptr);
+void HandleCommand(HelperCommand command) {
+    switch (command) {
+        case HelperCommand::ReloadSettings:
+            g_reloadSettings.store(true);
+            g_cancelScan.store(true);
+            break;
+        case HelperCommand::Reindex:
+            g_reindexNow.store(true);
+            break;
+        case HelperCommand::Stop:
+            g_stop.store(true);
+            g_cancelScan.store(true);
+            break;
+    }
 }
 
 uint64_t NowNs() {
@@ -166,6 +178,16 @@ int main() {
                      "launched via `pkexec indexed-helper`, never directly.\n");
         return 1;
     }
+
+    // Before anything slow, so closing the GUI also stops a first scan.
+    InstallSignalHandlers();
+    std::jthread controlThread(
+        []() { ListenForHelperCommands(STDIN_FILENO, g_stop, HandleCommand); });
+    // Any return from here on has to end that thread, or the join would wait
+    // for the GUI.
+    struct StopOnReturn {
+        ~StopOnReturn() { g_stop.store(true); }
+    } stopOnReturn;
 
     // Never read $HOME/$XDG_* here (docs/adr/0008): force the default XDG
     // derivation from the PKEXEC_UID-resolved home directory instead of any
@@ -294,7 +316,6 @@ int main() {
         scanner, store,
         [watchBudget](const std::string& root) { return ChooseMonitor(root, watchBudget); },
         writeStatus, [&liveSaves]() { liveSaves.MarkDirty(); }, indexFileIo);
-    InstallSignalHandlers();
 
     auto currentOptions = [&]() {
         ScanOptions options;
@@ -306,35 +327,84 @@ int main() {
         return StaleThresholdSeconds(settings.ReindexIntervalHours());
     };
 
-    indexer.StartIndexing(/*force=*/false, currentOptions(), dirs.indexPath, NowNs(),
-                          staleThresholdSeconds());
-    liveSaves.MarkSaved(NowNs());
-    logger.Log("initial indexing complete, starting live monitoring");
+    // False when cut short by a stop or a settings change: the index in memory
+    // and on disk are then what they were before.
+    bool indexComplete = false;
+    auto runIndexing = [&](bool force) {
+        // Cleared before looking at the requests, which are set before it, so
+        // one that arrives now still cancels.
+        g_cancelScan.store(false);
+        if (g_stop.load() || g_reloadSettings.load()) {
+            g_cancelScan.store(true);
+        }
+        const bool completed =
+            indexer.StartIndexing(force, currentOptions(), dirs.indexPath, NowNs(),
+                                  staleThresholdSeconds(), &g_cancelScan);
+        indexComplete = completed;
+        if (completed) {
+            liveSaves.MarkSaved(NowNs());
+        }
+        return completed;
+    };
 
     std::atomic<bool> monitorStop{false};
-    std::thread monitorThread(
-        [&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
+    std::thread monitorThread;
+    // Only on a complete index: after a first scan cut short, a live change
+    // would save an almost empty one over the user's.
+    auto startMonitoring = [&]() {
+        if (!indexComplete) {
+            return;
+        }
+        monitorStop.store(false);
+        monitorThread = std::thread([&indexer, &monitorStop, options = currentOptions()]() {
+            indexer.StartLiveMonitoring(options, monitorStop);
+        });
+    };
+    auto stopMonitoring = [&]() {
+        monitorStop.store(true);
+        if (monitorThread.joinable()) {
+            monitorThread.join();
+        }
+    };
+
+    if (runIndexing(/*force=*/false)) {
+        logger.Log("initial indexing complete, starting live monitoring");
+    }
+    startMonitoring();
+
+    // Re-reads the settings and does no more than their change asks for:
+    // nothing, taking folders out of the index, or a rebuild.
+    auto reloadSettings = [&]() {
+        const ScanOptions before = currentOptions();
+        const ElevationError error = LoadSettingsForRoot(dirs.configPath, *targetUser, settings);
+        if (error != ElevationError::kNone && error != ElevationError::kOpenFailed) {
+            logger.Log(std::string("refusing to read settings, keeping previous: ") +
+                           ElevationErrorName(error),
+                       LogLevel::Warning);
+        }
+        const ScanOptions after = currentOptions();
+        const RootsDiff roots = DiffRoots(before.rootPaths, after.rootPaths);
+        const ExclusionsDiff exclusions =
+            DiffExclusions(before.excludedPaths, after.excludedPaths, after.rootPaths);
+        const bool rebuild =
+            !indexComplete || !roots.added.empty() || !roots.removed.empty() || exclusions.reveals;
+        logger.Log(rebuild ? "settings reloaded, rebuilding index" : "settings reloaded");
+        if (!rebuild && exclusions.hidden.empty()) {
+            return;
+        }
+        stopMonitoring();
+        // First: a rebuild can take minutes.
+        indexer.HideFolders(exclusions.hidden, dirs.indexPath);
+        if (rebuild) {
+            runIndexing(/*force=*/true);
+        }
+        startMonitoring();
+    };
 
     bool loggedPartialCoverage = false;
     while (!g_stop.load()) {
         if (g_reloadSettings.exchange(false)) {
-            const ElevationError reloadError =
-                LoadSettingsForRoot(dirs.configPath, *targetUser, settings);
-            if (reloadError != ElevationError::kNone &&
-                reloadError != ElevationError::kOpenFailed) {
-                logger.Log(std::string("refusing to read settings, keeping previous: ") +
-                               ElevationErrorName(reloadError),
-                           LogLevel::Warning);
-            }
-            logger.Log("settings reloaded, rebuilding index");
-            monitorStop.store(true);
-            monitorThread.join();
-            indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
-                                  staleThresholdSeconds());
-            liveSaves.MarkSaved(NowNs());
-            monitorStop.store(false);
-            monitorThread =
-                std::thread([&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
+            reloadSettings();
         }
         // The Automatic Reindex interval also applies while the helper keeps
         // running (docs/adr/0015). The build timestamp only changes on this
@@ -361,21 +431,13 @@ int main() {
                 // changes held and replayed after the swap, so none made
                 // during the scan are lost (docs/adr/0015).
                 indexer.BeginBufferingLiveChanges();
-                indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
-                                      staleThresholdSeconds());
-                liveSaves.MarkSaved(NowNs());
-                indexer.ReplayBufferedLiveChanges(/*rebuildCompleted=*/true);
+                indexer.ReplayBufferedLiveChanges(runIndexing(/*force=*/true));
             } else {
                 // Partial coverage: restart monitoring with the rebuild, so
                 // unwatched folders and lost changes get a fresh start.
-                monitorStop.store(true);
-                monitorThread.join();
-                indexer.StartIndexing(/*force=*/true, currentOptions(), dirs.indexPath, NowNs(),
-                                      staleThresholdSeconds());
-                liveSaves.MarkSaved(NowNs());
-                monitorStop.store(false);
-                monitorThread = std::thread(
-                    [&]() { indexer.StartLiveMonitoring(currentOptions(), monitorStop); });
+                stopMonitoring();
+                runIndexing(/*force=*/true);
+                startMonitoring();
             }
         }
         if (liveSaves.ShouldSave(NowNs())) {
@@ -389,9 +451,8 @@ int main() {
     }
 
     // Process stop: matches the Warning-level start line above.
-    logger.Log("SIGTERM received, stopping monitoring and exiting", LogLevel::Warning);
-    monitorStop.store(true);
-    monitorThread.join();
+    logger.Log("stopping: indexed closed, or a stop signal", LogLevel::Warning);
+    stopMonitoring();
     if (liveSaves.HasPendingChanges()) {
         indexer.PersistLiveChanges(dirs.indexPath);
     }

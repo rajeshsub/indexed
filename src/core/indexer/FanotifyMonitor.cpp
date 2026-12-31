@@ -110,6 +110,26 @@ std::optional<HandleAndName> ExtractHandleAndName(const fanotify_event_info_fid*
     return HandleAndName{handle, std::string(namePtr, nameLen)};
 }
 
+// Opens `root` to name its mount to open_by_handle_at. Only a folder or an
+// ordinary file: this runs as root on a path the user chose, and opening a
+// pipe would hang the helper, or a device act on the hardware (docs/adr/0008).
+// Checked on an O_PATH fd, which opens nothing, then reopened through it, so
+// the file checked is the file opened.
+int OpenMountAnchor(const std::string& root) {
+    const int pathFd = open(root.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (pathFd < 0) {
+        return -1;
+    }
+    struct stat st{};
+    int fd = -1;
+    if (fstat(pathFd, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
+        const std::string reopen = "/proc/self/fd/" + std::to_string(pathFd);
+        fd = open(reopen.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    close(pathFd);
+    return fd;
+}
+
 // Joins a resolved directory path with a reported entry name.
 std::string JoinPath(const std::string& dirPath, const std::string& name) {
     if (!dirPath.empty() && dirPath.back() == '/') {
@@ -144,7 +164,8 @@ std::string ProcFdFileHandleResolver::ResolveDirPath(int mountFd,
     }
     // open_by_handle_at takes a non-const handle pointer; the kernel doesn't
     // modify it, but the glibc prototype isn't const-qualified.
-    int fd = open_by_handle_at(mountFd, const_cast<struct file_handle*>(handle), O_RDONLY);
+    int fd = open_by_handle_at(mountFd, const_cast<struct file_handle*>(handle),
+                               O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         return "";
     }
@@ -244,8 +265,13 @@ void FanotifyMonitor::StartMonitoring(const MonitorRequest& request,
                                       const std::atomic<bool>& stopToken) {
     const std::string& root = request.root;
     const ChangeCallback& onChange = request.onChange;
+    const int mountFd = OpenMountAnchor(root);
+    if (mountFd < 0) {
+        return;
+    }
     int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_DFID_NAME, O_RDONLY);
     if (fd < 0) {
+        close(mountFd);
         // Unavailable (no CAP_SYS_ADMIN, unsupported kernel, etc.) -- return
         // promptly rather than attempting fanotify_mark. See class comment:
         // callers don't need to check IsAvailable() themselves first.
@@ -254,18 +280,13 @@ void FanotifyMonitor::StartMonitoring(const MonitorRequest& request,
 
     if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, kEventMask, AT_FDCWD, root.c_str()) <
         0) {
+        close(mountFd);
         close(fd);
         return;
     }
     if (request.onCoverage) {
         // One mark covers the whole filesystem: nothing can go unwatched.
         request.onCoverage(MonitorCoverage{true, 0});
-    }
-
-    int mountFd = open(root.c_str(), O_RDONLY);
-    if (mountFd < 0) {
-        close(fd);
-        return;
     }
 
     std::vector<unsigned char> buffer(kReadBufferSize);

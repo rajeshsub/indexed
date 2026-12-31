@@ -19,13 +19,14 @@
 #include "Version.h"
 #include "indexer/ReindexSchedule.h"
 #include "indexer/StatusFile.h"
+#include "platform/SafePath.h"
 #include "settings/PathUtils.h"
 #include "ui/DisplayEntry.h"
+#include "ui/PathText.h"
 #include "ui/SettingsDialog.h"
 #include "ui/StatusText.h"
 #include <algorithm>
 #include <chrono>
-#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -131,6 +132,7 @@ MainWindow::MainWindow(Settings& settings, IndexStore& store, ISearchEngine& eng
     // hotplug notices, which all share that transient slot).
     indexStatusLabel_ = new QLabel(tr("No index yet."), this);
     indexStatusLabel_->setObjectName("indexStatusLabel");
+    indexStatusLabel_->setTextFormat(Qt::PlainText);  // it names the indexed folders
     statusBar()->addPermanentWidget(indexStatusLabel_);
     searchOptionsLabel_ = new QLabel(this);
     statusBar()->addPermanentWidget(searchOptionsLabel_);
@@ -153,17 +155,21 @@ MainWindow::MainWindow(Settings& settings, IndexStore& store, ISearchEngine& eng
 }
 
 std::optional<std::string> MainWindow::RunFileOperation(const FileOperation& operation) {
-    if (operation.type == FileOperation::Type::MoveToTrash) {
-        if (QFile(QString::fromStdString(operation.path)).moveToTrash()) {
-            return std::nullopt;
-        }
-        return std::string("could not move to Trash");
+    if (operation.type == FileOperation::Type::DeletePermanently) {
+        return RemovePermanently(operation.path);
     }
-    std::error_code ec;
-    if (std::filesystem::remove(operation.path, ec)) {
+    // Qt's Trash takes a path as text, so for other names it would look for,
+    // and could find, a different file.
+    if (!IsValidUtf8(operation.path)) {
+        return std::string("its name isn't valid UTF-8, which the Trash can't store");
+    }
+    if (std::optional<std::string> reason = CheckParentFolder(operation.path)) {
+        return reason;
+    }
+    if (QFile(QString::fromStdString(operation.path)).moveToTrash()) {
         return std::nullopt;
     }
-    return ec ? ec.message() : std::string("no such file");
+    return std::string("could not move to Trash");
 }
 
 MainWindow::~MainWindow() {
@@ -177,8 +183,13 @@ MainWindow::~MainWindow() {
         disconnect(helperProcess_, nullptr, this, nullptr);
     }
     if (elevated_ && helperProcess_ && helperProcess_->state() == QProcess::Running) {
-        SendSignalToHelper(SIGTERM);
-        helperProcess_->waitForFinished(3000);
+        SendToHelper(HelperCommand::Stop);
+        if (!helperProcess_->waitForFinished(3000)) {
+            // Busy with a last save, say. It has been told and will stop;
+            // destroying the QProcess would wait half a minute for it, since
+            // it can't kill a root process.
+            helperProcess_->setParent(nullptr);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(liveness_->mutex);
@@ -287,7 +298,8 @@ void MainWindow::OpenPath(const QString& path) {
     // Detached, so a stat hung on a dead mount can't hold up closing the
     // app either; the result is posted only while the window still exists.
     std::thread([this, path, liveness = liveness_]() {
-        const bool exists = QFileInfo::exists(path);
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(PathFromQString(path), ec);
         std::lock_guard<std::mutex> lock(liveness->mutex);
         if (liveness->alive) {
             QMetaObject::invokeMethod(
@@ -299,7 +311,7 @@ void MainWindow::OpenPath(const QString& path) {
 
 void MainWindow::OnOpenPathChecked(const QString& path, bool exists) {
     if (exists) {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+        QDesktopServices::openUrl(FileUrlFromPath(PathFromQString(path)));
         return;
     }
     auto* box = new QMessageBox(QMessageBox::Question, tr("indexed"),
@@ -320,8 +332,9 @@ void MainWindow::RevealPath(const QString& path) {
     // manager must never stall the UI (docs/adr/0014). Falls back to opening
     // the parent directory whenever the call fails (indexed-plan.md §17
     // risk 9).
-    const auto fallback = [path]() {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    const std::filesystem::path file = PathFromQString(path);
+    const auto fallback = [folder = file.parent_path().string()]() {
+        QDesktopServices::openUrl(FileUrlFromPath(folder));
     };
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
@@ -331,7 +344,8 @@ void MainWindow::RevealPath(const QString& path) {
     QDBusMessage call = QDBusMessage::createMethodCall("org.freedesktop.FileManager1",
                                                        "/org/freedesktop/FileManager1",
                                                        "org.freedesktop.FileManager1", "ShowItems");
-    call << QStringList{QUrl::fromLocalFile(path).toString()} << QString();
+    call << QStringList{QString::fromLatin1(FileUrlFromPath(file.string()).toEncoded())}
+         << QString();
     auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(call, /*timeout=*/5000), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
             [fallback](QDBusPendingCallWatcher* finished) {
@@ -343,14 +357,19 @@ void MainWindow::RevealPath(const QString& path) {
 }
 
 void MainWindow::DeletePermanently(const QStringList& paths) {
+    QStringList shown;
+    shown.reserve(paths.size());
+    std::transform(paths.cbegin(), paths.cend(), std::back_inserter(shown),
+                   [](const QString& path) { return DisplayPath(PathFromQString(path)); });
     const QString question =
         paths.size() == 1
-            ? tr("Permanently delete this file? This cannot be undone.\n\n%1").arg(paths.first())
+            ? tr("Permanently delete this file? This cannot be undone.\n\n%1").arg(shown.first())
             : tr("Permanently delete these %1 files? This cannot be undone.\n\n%2")
                   .arg(paths.size())
-                  .arg(paths.join('\n'));
+                  .arg(shown.join('\n'));
     auto* box = new QMessageBox(QMessageBox::Warning, tr("indexed"), question,
                                 QMessageBox::Yes | QMessageBox::No, this);
+    box->setTextFormat(Qt::PlainText);  // a file name is never markup
     box->setDefaultButton(QMessageBox::No);
     box->setAttribute(Qt::WA_DeleteOnClose);
     connect(box, &QMessageBox::finished, this, [this, box, paths]() {
@@ -370,8 +389,8 @@ void MainWindow::RunFileOperations(FileOperation::Type type, const QStringList& 
     std::vector<FileOperation> operations;
     operations.reserve(static_cast<size_t>(paths.size()));
     for (const QString& path : paths) {
-        operations.push_back(FileOperation{type, path.toStdString()});
-        pendingPaths_.insert(path.toStdString());
+        operations.push_back(FileOperation{type, PathFromQString(path)});
+        pendingPaths_.insert(operations.back().path);
     }
     resultModel_->SetPendingPaths(pendingPaths_);
     pendingOperationVerbs_.push_back(verb);
@@ -385,8 +404,7 @@ void MainWindow::OnFileOperationsFinished(const FileOperationReport& report) {
     QStringList failed;
     for (const auto& [path, reason] : report.failed) {
         pendingPaths_.erase(path);
-        failed.append(
-            tr("%1 (%2)").arg(QString::fromStdString(path), QString::fromStdString(reason)));
+        failed.append(tr("%1 (%2)").arg(DisplayPath(path), QString::fromStdString(reason)));
     }
     resultModel_->SetPendingPaths(pendingPaths_);
     // Batches finish in the order they were requested.
@@ -407,6 +425,7 @@ void MainWindow::ReportDeletionFailures(const QString& verb, const QStringList& 
         tr("Could not %1 %n file(s):\n\n%2", nullptr, static_cast<int>(failed.size()))
             .arg(verb, failed.join('\n')),
         QMessageBox::Ok, this);
+    box->setTextFormat(Qt::PlainText);
     box->setAttribute(Qt::WA_DeleteOnClose);
     box->open();
 }
@@ -449,7 +468,7 @@ void MainWindow::UpdateIdleStatus() {
     if (!coverage.empty()) {
         text += " | " + coverage;
     }
-    indexStatusLabel_->setText(QString::fromStdString(text));
+    indexStatusLabel_->setText(DisplayPath(text));
     // Rule 33 disclosure (docs/adr/0015): say what partial coverage means
     // and how to get full coverage.
     QString tooltip;
@@ -499,7 +518,7 @@ void MainWindow::RunReindexCheck(uint64_t nowNs) {
 
 void MainWindow::RebuildIndex() {
     if (elevated_) {
-        SendSignalToHelper(SIGUSR1);  // §9.3: reindex-now request; the helper owns the index
+        SendToHelper(HelperCommand::Reindex);  // the helper owns the index
     } else {
         StartIndexing(/*force=*/true);
     }
@@ -571,7 +590,7 @@ void MainWindow::ShowSettingsDialog() {
 }
 
 void MainWindow::ApplySettings(const SettingsDialogResult& result) {
-    const std::vector<std::string> oldRoots = settings_.SelectedRoots();
+    const ScanOptions oldOptions = CurrentScanOptions();
     settings_.SetSelectedRoots(result.selectedRoots);
     settings_.SetExcludedPaths(result.excludedPaths);
     settings_.SetReindexIntervalHours(result.reindexIntervalHours);
@@ -582,15 +601,18 @@ void MainWindow::ApplySettings(const SettingsDialogResult& result) {
 
     if (elevated_) {
         // The helper owns indexing while elevated (§7.7); it re-reads the
-        // INI itself on SIGHUP rather than the GUI diffing roots locally.
-        SendSignalToHelper(SIGHUP);
+        // INI itself when told rather than the GUI diffing roots locally.
+        SendToHelper(HelperCommand::ReloadSettings);
+        // A folder just excluded leaves the results now, not once the helper
+        // has saved an index without it.
+        service_->RequestReload(settings_.ExcludedPaths());
         return;
     }
 
     // §19: old vs new roots -> incremental add/remove, or a full rebuild
     // when both changed; the index is saved and monitoring restarted on the
     // new roots, all on IndexService's worker (docs/adr/0014).
-    service_->RequestSettingsChange(oldRoots, CurrentScanOptions(),
+    service_->RequestSettingsChange(oldOptions, CurrentScanOptions(),
                                     StaleThresholdSeconds(settings_.ReindexIntervalHours()),
                                     /*monitorAfter=*/true);
 }
@@ -650,7 +672,7 @@ void MainWindow::OnHelperFinished() {
     elevateAction_->setText(tr("Elevate for Full-System Access…"));
     if (wasElevated) {
         statusBar()->showMessage(tr("Full-system access ended; indexing locally again."), 8000);
-        // A Settings change or rebuild signalled to it may never have been
+        // A Settings change or rebuild sent to it may never have been
         // applied (pkexec starts before its password prompt), so rebuild
         // rather than reload a possibly outdated index.
         StartIndexing(/*force=*/helperMayHaveMissedRequest_);
@@ -681,7 +703,7 @@ void MainWindow::OnHelperStarted() {
     // catch its first appearance (indexed-plan.md §9.3).
     indexWatcher_ = new IndexFileWatcher(QString::fromStdString(idxFilePath_), this);
     connect(indexWatcher_, &IndexFileWatcher::Changed, this,
-            [this]() { service_->RequestReload(); });
+            [this]() { service_->RequestReload(settings_.ExcludedPaths()); });
     helperWatcher_ = new QFileSystemWatcher(this);
     const QString statusDir =
         QString::fromStdString(std::filesystem::path(statusFilePath_).parent_path().string());
@@ -697,13 +719,18 @@ void MainWindow::OnHelperStarted() {
     });
 }
 
-void MainWindow::SendSignalToHelper(int signal) {
-    if (signal == SIGHUP || signal == SIGUSR1) {
+void MainWindow::SendToHelper(HelperCommand command) {
+    if (command != HelperCommand::Stop) {
         helperMayHaveMissedRequest_ = true;
     }
-    if (helperProcess_ != nullptr && helperProcess_->state() == QProcess::Running) {
-        kill(static_cast<pid_t>(helperProcess_->processId()), signal);
+    if (helperProcess_ == nullptr || helperProcess_->state() != QProcess::Running) {
+        return;
     }
+    if (command == HelperCommand::Stop) {
+        helperProcess_->closeWriteChannel();
+        return;
+    }
+    helperProcess_->write(QByteArray::fromStdString(HelperCommandLine(command)));
 }
 
 void MainWindow::OnHelperFileChanged(const QString& path) {
@@ -735,11 +762,11 @@ void MainWindow::UpdateStatusFromHelperFile() {
         if (hasIndex_) {
             UpdateIdleStatus();  // one place builds the summary and coverage notice
         } else {
-            indexStatusLabel_->setText(QString::fromStdString(IndexSummaryText(
+            indexStatusLabel_->setText(DisplayPath(IndexSummaryText(
                 status->filesIndexed, status->locations, status->indexAgeSeconds)));
         }
     } else {
-        statusBar()->showMessage(QString::fromStdString(status->message));
+        statusBar()->showMessage(DisplayPath(status->message));
     }
 }
 
@@ -763,7 +790,7 @@ void MainWindow::StartHotplugWatcher() {
                 if (!existed) {
                     const QString msg =
                         tr("Filesystem %1 mounted -- add it in Settings to index it.")
-                            .arg(QString::fromStdString(mount.mountPoint));
+                            .arg(DisplayPath(mount.mountPoint));
                     QMetaObject::invokeMethod(
                         this, [this, msg]() { statusBar()->showMessage(msg, 8000); },
                         Qt::QueuedConnection);
@@ -774,8 +801,8 @@ void MainWindow::StartHotplugWatcher() {
                     current.begin(), current.end(),
                     [&](const MountInfo& m) { return m.mountPoint == mount.mountPoint; });
                 if (!stillMounted) {
-                    const QString msg = tr("Filesystem %1 unmounted.")
-                                            .arg(QString::fromStdString(mount.mountPoint));
+                    const QString msg =
+                        tr("Filesystem %1 unmounted.").arg(DisplayPath(mount.mountPoint));
                     QMetaObject::invokeMethod(
                         this, [this, msg]() { statusBar()->showMessage(msg, 8000); },
                         Qt::QueuedConnection);

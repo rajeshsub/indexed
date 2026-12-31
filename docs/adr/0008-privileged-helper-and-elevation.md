@@ -29,7 +29,7 @@ follow-on ADR if/when deb/rpm/AUR packaging is pursued.
 persistent across GUI restarts: `pkexec indexed-helper` is invoked once, at the first
 privileged action in a session; the resulting process performs the initial scan-if-stale
 and then blocks holding the fanotify monitor for the remainder of the session; the GUI
-sends `SIGTERM` on exit. This yields **one polkit prompt per GUI session**, not one per
+closes the helper's input on exit, which stops it (ADR-0019). This yields **one polkit prompt per GUI session**, not one per
 action, while avoiding the lifecycle-management complexity of a detached/systemd process
 (no pidfile discovery, no "is a helper already running" singleton logic, no explicit
 "stop monitoring" UI needed for v0.1.0).
@@ -145,3 +145,15 @@ while the GUI keeps `IndexSerializer::Load`/`Save`.
 The helper is now installed root-owned by the `.rpm` and `.deb` packages, and the GUI
 runs pkexec on its full path; see `docs/adr/0018-helper-ships-in-native-packages.md`.
 The AppImage no longer carries the helper.
+
+## Follow-up -- limits on what the helper parses (2026-12-31)
+
+The settings and index files belong to the user, and root parses them. Damaged files were
+already refused; files made to exhaust memory were not (measured: a 336 KB index unpacked
+into 2.5 GB). So:
+
+- The settings file is read up to 1 MiB, and `Settings` won't save a larger one.
+- Each index entry needs path bytes of its own: the path lengths may not add up to more than
+  the path block holds. Before the index is unpacked, the memory it needs is worked out from
+  its contents; one that needs over half of the machine's memory counts as damaged, so it is
+  rebuilt.

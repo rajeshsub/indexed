@@ -407,3 +407,52 @@ TEST(IndexSerializerTest, RejectsRecordWhosePathBoundsOverflow) {
 
     EXPECT_FALSE(crafted.WriteAndLoad("path_overflow").success);
 }
+
+// 336 KB of records all naming the same 64 KB of path bytes used to unpack
+// into gigabytes of lowercase names.
+TEST(IndexSerializerTest, RejectsRecordsThatSharePathBytes) {
+    IndexPool pool;
+    pool.AddEntry(MakeEntry("aa", "/aa", 1, 1));
+    pool.AddEntry(MakeEntry("bb", "/bb", 1, 1));
+    CraftedIndex crafted;
+    crafted.bytes = IndexSerializer::Serialize(pool, 1, 0);
+    crafted.firstRecord = kHeaderSize + sizeof(uint64_t) + pool.PathPool().size();
+    ASSERT_TRUE(crafted.WriteAndLoad("own_bytes").success);
+
+    crafted.Put(crafted.firstRecord + kRecordPathOffsetField, uint64_t{0});
+    crafted.Put(crafted.firstRecord + kRecordPathLenField, uint32_t{4});
+    crafted.ResealCrc();
+    EXPECT_FALSE(crafted.WriteAndLoad("shared_bytes").success);
+}
+
+TEST(IndexSerializerTest, RejectsAFileTooBigToReadIntoTheAllowedMemory) {
+    IndexPool pool;
+    pool.AddEntry(MakeEntry("a.txt", "/home/user/" + std::string(4000, 'd') + "/a.txt", 1, 1));
+    const std::string path = TempFilePath("size_limit");
+    ASSERT_TRUE(IndexSerializer::Save(path, pool, 1, 0));
+    const uint64_t size = std::filesystem::file_size(path);
+
+    EXPECT_TRUE(IndexSerializer::Load(path, 2 * size).success);
+    EXPECT_FALSE(IndexSerializer::Load(path, 2 * size - 1).success);
+    std::remove(path.c_str());
+}
+
+// A name of nothing but one-letter words takes far more memory loaded than on
+// disk, so the file's size alone says too little.
+TEST(IndexSerializerTest, RejectsAFileThatUnpacksIntoTooMuchMemory) {
+    std::string name;
+    while (name.size() < 4000) {
+        name += ".a";
+    }
+    IndexPool pool;
+    for (int i = 0; i < 100; ++i) {
+        pool.AddEntry(MakeEntry(name, "/" + std::to_string(i) + "/" + name, 1, 1));
+    }
+    const std::string path = TempFilePath("unpacks");
+    ASSERT_TRUE(IndexSerializer::Save(path, pool, 1, 0));
+    const uint64_t size = std::filesystem::file_size(path);
+
+    EXPECT_FALSE(IndexSerializer::Load(path, 4 * size).success);
+    EXPECT_TRUE(IndexSerializer::Load(path, 32 * size).success);
+    std::remove(path.c_str());
+}

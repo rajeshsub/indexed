@@ -28,3 +28,23 @@ tracked as future work, not silently dropped.
 - README's "Releases" section documents `sha256sum -c SHA256SUMS`.
 - Tags remain unsigned for now; `git tag -v` will not verify. Revisit this ADR (supersede,
   don't edit) if/when a signing key is set up.
+
+## Follow-up -- what runs beside the publishing token (2026-12-31)
+
+A checksum says that a file is the one CI published. It says nothing about the tools that
+made it, and those were fetched from "continuous" releases, which upstream replaces in
+place, in the same job that could write to the repository. So:
+
+- `build-appimage.sh` pins every tool it downloads, AppImage runtime included, to a dated
+  release and its SHA-256, and stops on a mismatch.
+- The AppImage is built in a job of its own with a read-only token, on every run started by
+  hand too, so a change to the tools is tried before a tag. The release job downloads what
+  the other jobs built, writes the checksums and publishes. It is the only job with write
+  access, and it builds nothing.
+- A release waits for the dependency scan, which now looks at every pinned dependency. The
+  pull-request variant it used compares a commit with itself on any other run, so it never
+  reported anything.
+- `cmake/Hardening.cmake` sets the compiler's hardening (position-independent executables,
+  stack protector, fortified libc calls, read-only relocations) in the build. Fedora's
+  compiler has it off by default, so the `.rpm` helper had none of it.
+  `check-installed-package.sh` checks both packages.

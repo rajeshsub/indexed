@@ -153,3 +153,31 @@ TEST(IniFile, SaveOverwritesPreviousContentsOfFile) {
 
     std::remove(path.c_str());
 }
+
+// Root reads this file for a user who controls it (docs/adr/0008).
+TEST(IniFile, RefusesAFileOver1MiB) {
+    const std::string path = TempFilePath("too_big");
+    {
+        std::ofstream out(path);
+        out << "LogLevel=INFO\n# " << std::string(1024 * 1024, 'x') << "\n";
+    }
+    IniFile ini;
+    EXPECT_FALSE(ini.Load(path));
+    EXPECT_FALSE(ini.Has("LogLevel"));
+    std::remove(path.c_str());
+}
+
+// Otherwise Settings could write a file it then can't read back.
+TEST(IniFile, RefusesToSaveOver1MiBAndKeepsTheOldFile) {
+    const std::string path = TempFilePath("too_big_save");
+    IniFile ini;
+    ini.SetString("Key", "old");
+    ASSERT_TRUE(ini.Save(path));
+    ini.SetString("Key", std::string(1024 * 1024, 'x'));
+    EXPECT_FALSE(ini.Save(path));
+
+    IniFile reloaded;
+    ASSERT_TRUE(reloaded.Load(path));
+    EXPECT_EQ(reloaded.GetString("Key"), "old");
+    std::remove(path.c_str());
+}

@@ -9,10 +9,12 @@
 #include <QTest>
 #include <QUrl>
 
+#include "ui/PathText.h"
 #include "ui/ResultView.h"
 #include <string>
 
 using indexed::DisplayEntry;
+using indexed::PathFromQString;
 using indexed::ResultModel;
 using indexed::ResultView;
 
@@ -131,6 +133,8 @@ private slots:
     void doubleClickOnARowEmitsOpenRequested();
     void doubleClickBelowTheLastRowEmitsNothing();
     void singleClickSelectsWithoutOpening();
+    void actionsUseTheExactNameWhenItIsNotText();
+    void rowsShowHiddenCharacters();
 
 private:
     // Fresh view+model wired together, populated with ThreeEntries().
@@ -689,6 +693,31 @@ void TestResultView::singleClickSelectsWithoutOpening() {
 
     QCOMPARE(view.SelectedFullPaths(), QStringList{"/home/user/docs/beta.txt"});
     QCOMPARE(spy.count(), 0);
+}
+
+// "caf\xE9.txt" isn't UTF-8. Turning it into text would name another file.
+void TestResultView::actionsUseTheExactNameWhenItIsNotText() {
+    ResultModel model;
+    model.SetEntries({MakeEntry("caf\xE9 1.txt", "/a", 1, 1)});
+    ResultView view;
+    view.SetResultModel(&model);
+    view.setCurrentIndex(model.index(0, 0));
+
+    QCOMPARE(PathFromQString(view.FullPathForRow(0)), std::string("/a/caf\xE9 1.txt"));
+    QTest::keyClick(&view, Qt::Key_X, Qt::ControlModifier);
+    const QMimeData* mime = QApplication::clipboard()->mimeData();
+    QCOMPARE(mime->data("x-special/gnome-copied-files"),
+             QByteArray("cut\nfile:///a/caf%E9%201.txt"));
+    QCOMPARE(mime->urls().at(0).toEncoded(), QByteArray("file:///a/caf%E9%201.txt"));
+}
+
+void TestResultView::rowsShowHiddenCharacters() {
+    ResultModel model;
+    model.SetEntries({MakeEntry("invoice\u202Efdp.exe", "/a\nb", 1, 1)});
+    QCOMPARE(model.data(model.index(0, ResultModel::kName)).toString(),
+             QString("invoice[U+202E]fdp.exe"));
+    QCOMPARE(model.data(model.index(0, ResultModel::kPath)).toString(),
+             QStringLiteral("/a\u2424b"));
 }
 
 QTEST_MAIN(TestResultView)

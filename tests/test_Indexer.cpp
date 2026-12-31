@@ -1462,3 +1462,35 @@ TEST(Indexer, CoverageIsIncompleteUntilTheMonitorsReport) {
     ASSERT_FALSE(reported.empty());
     EXPECT_EQ(std::count(reported.begin(), reported.end(), true), 0);
 }
+
+// Excluded folders can change without the index file following: the app closed
+// before the change was applied.
+TEST(Indexer, LoadedIndexLeavesOutExcludedFolders) {
+    IndexPool pool;
+    for (const char* path : {"/s/a.txt", "/s/private", "/s/private/x.txt", "/s/private2"}) {
+        FileEntry entry;
+        entry.path = path;
+        entry.name = entry.path.substr(entry.path.find_last_of('/') + 1);
+        pool.AddEntry(entry);
+    }
+    const std::string idx = ::testing::TempDir() + "indexed_test_indexer_excluded.idx";
+    ASSERT_TRUE(IndexSerializer::Save(idx, pool, 1, 0));
+
+    indexed::WalkScanner scanner;
+    indexed::IndexStore store;
+    Indexer indexer(scanner, store, nullptr, nullptr);
+    ScanOptions options;
+    options.rootPaths = {"/s"};
+    options.excludedPaths = {"/s/private/"};
+    ASSERT_TRUE(indexer.StartIndexing(/*force=*/false, options, idx, 2, 3600));
+
+    EXPECT_TRUE(store.GetPool().FindByPath("/s/a.txt").has_value());
+    EXPECT_TRUE(store.GetPool().FindByPath("/s/private2").has_value());
+    EXPECT_FALSE(store.GetPool().FindByPath("/s/private").has_value());
+    EXPECT_FALSE(store.GetPool().FindByPath("/s/private/x.txt").has_value());
+    // The file is put right too, and stays as old as it was.
+    const IndexSerializer::LoadResult onDisk = IndexSerializer::Load(idx);
+    EXPECT_EQ(onDisk.pool.Count(), 2u);
+    EXPECT_EQ(onDisk.buildTimestampNs, 1u);
+    std::remove(idx.c_str());
+}

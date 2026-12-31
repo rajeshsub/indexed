@@ -7,22 +7,6 @@
 
 namespace indexed {
 
-namespace {
-
-// True when `path` is pathPrefix itself or a true descendant of it
-// (pathPrefix + "/" + anything). A bare prefix match ("/home/user2..."
-// against "/home/user") must NOT count -- that's a sibling directory, not a
-// descendant.
-bool IsUnderPath(std::string_view path, std::string_view pathPrefix) {
-    if (path == pathPrefix) {
-        return true;
-    }
-    return path.size() > pathPrefix.size() && path.substr(0, pathPrefix.size()) == pathPrefix &&
-           path[pathPrefix.size()] == '/';
-}
-
-}  // namespace
-
 void IndexStore::BeginWrite() {
     size_t expectedEntries = 0;
     {
@@ -66,6 +50,7 @@ void IndexStore::AbortWrite() {
 void IndexStore::ApplyAdd(const FileEntry& entry) {
     std::unique_lock lock(mutex_);
     pool_.AddEntry(entry);
+    ReclaimDeletedLocked();
 }
 
 void IndexStore::ApplyRemove(std::string_view path) {
@@ -73,6 +58,7 @@ void IndexStore::ApplyRemove(std::string_view path) {
     auto found = pool_.FindByPath(path);
     if (found.has_value()) {
         pool_.MarkDeleted(*found);
+        ReclaimDeletedLocked();
     }
 }
 
@@ -92,18 +78,23 @@ bool IndexStore::ApplyRename(std::string_view oldPath, std::string_view newPath)
     entry.attributes = old.attributes;
     pool_.MarkDeleted(*found);
     pool_.AddEntry(entry);
+    ReclaimDeletedLocked();
     return true;
 }
 
 void IndexStore::RemoveEntriesUnderPath(std::string_view pathPrefix) {
     std::unique_lock lock(mutex_);
-    for (size_t i = 0; i < pool_.Count(); ++i) {
-        if (pool_.IsDeleted(i)) {
-            continue;
-        }
-        if (IsUnderPath(pool_.GetEntry(i).path, pathPrefix)) {
-            pool_.MarkDeleted(i);
-        }
+    pool_.MarkDeletedUnder({std::string(pathPrefix)});
+    ReclaimDeletedLocked();
+}
+
+void IndexStore::ReclaimDeletedLocked() {
+    // Copying the live entries costs less than the deletions that led here, so
+    // memory stays within about twice the live index at a constant cost per
+    // deletion.
+    const size_t deleted = pool_.DeletedCount();
+    if (deleted >= kMinDeletedToReclaim && deleted > pool_.Count() - deleted) {
+        pool_ = pool_.WithoutDeleted();
     }
 }
 
