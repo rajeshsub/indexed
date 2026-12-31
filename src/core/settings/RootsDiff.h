@@ -20,4 +20,17 @@ struct RootsDiff {
 RootsDiff DiffRoots(const std::vector<std::string>& oldRoots,
                     const std::vector<std::string>& newRoots);
 
+// What a change of Excluded folders means for an index of `roots`.
+struct ExclusionsDiff {
+    // Folders to take out of the index: excluded now, not covered before.
+    std::vector<std::string> hidden;
+    // A folder in or around a root is no longer excluded, so the index lacks
+    // files it should have and only a rebuild finds them.
+    bool reveals = false;
+};
+
+ExclusionsDiff DiffExclusions(const std::vector<std::string>& oldExcluded,
+                              const std::vector<std::string>& newExcluded,
+                              const std::vector<std::string>& roots);
+
 }  // namespace indexed

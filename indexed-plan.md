@@ -169,8 +169,8 @@ Mirror winindex's clean, interface-driven, dependency-injected structure.
 - **`indexed-helper`** -- the privileged indexer + fanotify monitor. Launched on demand via
   `pkexec` (decided in grill-me: no setcap/systemd path for v0.1.0 -- see
   `docs/adr/0008-privileged-helper-and-elevation.md`), runs as **root**, and lives for the
-  duration of the GUI session (launched at first privileged action, stopped via `SIGTERM`
-  when the GUI exits). It resolves the invoking user via `PKEXEC_UID` + `getpwuid()` (never
+  duration of the GUI session (launched at first privileged action, stopped
+  when the GUI exits, ADR-0019). It resolves the invoking user via `PKEXEC_UID` + `getpwuid()` (never
   trusts `$HOME`/`$XDG_*` env vars) and writes the index/status files into *that* user's XDG
   dirs with correct ownership, guarding every write with `O_NOFOLLOW` + ownership checks to
   prevent a symlink-based root write-anywhere (§9.2).
@@ -450,7 +450,7 @@ Port winindex `Indexer` control flow:
   `Idle, Scanning, LoadingIndex, WatchingForChanges, Error`.
 - **Where it runs:** the scanning + monitoring work is performed by the **`indexed-helper`**
   process (§9), launched via `pkexec` for the lifetime of the GUI session. The GUI's
-  `Indexer` instance signals the helper (`SIGHUP`/`SIGUSR1`/`SIGTERM`, §9.3) and watches the
+  `Indexer` instance sends the helper commands (§9.3) and watches the
   index + status files for updates; it never talks to the helper any other way.
 
 ---
@@ -500,8 +500,7 @@ follow-on ADR; it isn't designed here because AppImage is the only v0.1.0 packag
 - **Lifecycle:** the GUI launches the helper once -- at first privileged action (initial
   index build or enabling live monitoring), not at every action -- and it runs for the
   **lifetime of the GUI session**: it performs the initial scan-if-stale, then blocks
-  holding the fanotify monitor. The GUI sends `SIGTERM` when it exits (or the user
-  explicitly stops monitoring). This means **one polkit prompt per GUI session**, not one
+  holding the fanotify monitor. It stops when the GUI exits (ADR-0019). This means **one polkit prompt per GUI session**, not one
   per action. No systemd service, no persistence across GUI restarts -- a fresh session
   re-prompts and re-evaluates staleness (§8's rescan-if-stale mitigation already covers the
   resulting drift, so this isn't a new gap).
@@ -521,6 +520,9 @@ follow-on ADR; it isn't designed here because AppImage is the only v0.1.0 packag
     needs a runnable check (engineering-standards rule 15).
 
 ### 9.3 GUI ↔ helper interaction
+*The signals below never reached a helper running as root; ADR-0019 replaced them with
+commands on its standard input. The shared files stand.*
+
 Resolved in grill-me: a fixed, small set of Unix signals plus shared files -- no socket, no
 D-Bus service, no request/response protocol. Three commands and one status readout don't
 justify more machinery (see `docs/adr/0007-fanotify-vs-inotify-monitoring.md` for the
@@ -866,8 +868,8 @@ ADRs in `docs/adr/`; the rest are folded directly into the relevant section abov
    setcap) -- see `docs/adr/0008-privileged-helper-and-elevation.md`. Setcap deferred until
    distro packaging is actually pursued.
 2. **Helper lifecycle:** tied to the GUI session (launched once via pkexec, holds the
-   fanotify monitor, `SIGTERM` on GUI exit) -- not a systemd-style always-on service.
-3. **GUI↔helper channel:** Unix signals (`SIGHUP`/`SIGUSR1`/`SIGTERM`) + a shared status
+   fanotify monitor, stops with the GUI) -- not a systemd-style always-on service.
+3. **GUI↔helper channel:** commands on the helper's input (ADR-0019) + a shared status
    file for progress; `.idx` itself stays whole-file-reload, not a delta protocol -- see
    `docs/adr/0007-fanotify-vs-inotify-monitoring.md`.
 4. **List separator:** newline-delimited for `SelectedRoots`/`ExcludedPaths` (§12.1).

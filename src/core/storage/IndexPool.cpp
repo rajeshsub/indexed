@@ -2,9 +2,11 @@
 
 #include <absl/hash/hash.h>
 
+#include "settings/PathUtils.h"
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace indexed {
 
@@ -123,10 +125,50 @@ void IndexPool::MarkDeleted(size_t index) {
     }
     UnindexLivePath(index);
     meta.deleted = 1;
+    ++deletedCount_;
+}
+
+void IndexPool::MarkDeletedUnder(const std::vector<std::string>& folders) {
+    if (folders.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < meta_.size(); ++i) {
+        if (meta_[i].deleted == 0 && IsPathExcluded(PathAt(i), folders)) {
+            MarkDeleted(i);
+        }
+    }
 }
 
 bool IndexPool::IsDeleted(size_t index) const {
     return meta_.at(index).deleted != 0;
+}
+
+size_t IndexPool::DeletedCount() const {
+    return deletedCount_;
+}
+
+IndexPool IndexPool::WithoutDeleted() const {
+    IndexPool live(pathHash_);
+    live.Reserve(meta_.size() - deletedCount_);
+    for (size_t i = 0; i < meta_.size(); ++i) {
+        if (meta_[i].deleted != 0) {
+            continue;
+        }
+        const EntryView entry = GetEntry(i);
+        EntryMeta meta = meta_[i];
+        meta.pathOffset = live.pathPool_.size();
+        live.pathPool_.insert(live.pathPool_.end(), entry.path.begin(), entry.path.end());
+        meta.nameLowerOffset = live.nameLowerPool_.size();
+        live.nameLowerPool_.insert(live.nameLowerPool_.end(), entry.nameLower.begin(),
+                                   entry.nameLower.end());
+        live.nameTokenStart_.push_back(static_cast<uint32_t>(live.nameTokenSpans_.size()));
+        live.nameTokenCount_.push_back(nameTokenCount_[i]);
+        live.nameTokenSpans_.insert(live.nameTokenSpans_.end(), entry.nameTokenSpans.begin(),
+                                    entry.nameTokenSpans.end());
+        live.meta_.push_back(meta);
+        live.IndexLivePath(live.meta_.size() - 1);
+    }
+    return live;
 }
 
 uint64_t IndexPool::DefaultPathHash(std::string_view path) {
@@ -147,6 +189,7 @@ void IndexPool::IndexLivePath(size_t index) {
         // an index written before this rule existed, as it loads.
         UnindexHashedPath(*existing, hash);
         meta_[*existing].deleted = 1;
+        ++deletedCount_;
     }
     const auto [slot, inserted] =
         liveIndexByPathHash_.try_emplace(hash, static_cast<uint32_t>(index));
@@ -203,6 +246,29 @@ const std::vector<char>& IndexPool::PathPool() const {
 
 const std::vector<char>& IndexPool::NameLowerPool() const {
     return nameLowerPool_;
+}
+
+uint64_t IndexPool::MemoryToLoad(const std::vector<EntryMeta>& meta,
+                                 const std::vector<char>& pathPool) {
+    // A vector that grows by doubling holds up to three times its contents
+    // while it moves.
+    constexpr uint64_t kGrowth = 3;
+    constexpr uint64_t kPerEntry =
+        sizeof(EntryMeta) + kGrowth * (sizeof(uint32_t) + sizeof(uint16_t)) +
+        2 * (sizeof(std::pair<uint64_t, uint32_t>) + 1);  // the path index, at worst half full
+    uint64_t names = 0;
+    uint64_t tokens = 0;
+    for (const EntryMeta& m : meta) {
+        names += m.pathLen - m.nameStart;
+        bool inToken = false;
+        for (uint64_t i = m.pathOffset + m.nameStart; i < m.pathOffset + m.pathLen; ++i) {
+            const bool separator = IsSeparator(pathPool[i]);
+            tokens += !separator && !inToken ? 1 : 0;
+            inToken = !separator;
+        }
+    }
+    return pathPool.size() + meta.size() * kPerEntry +
+           kGrowth * (names + tokens * sizeof(TokenSpan));
 }
 
 IndexPool IndexPool::LoadFromPathPool(std::vector<EntryMeta> meta, std::vector<char> pathPool) {

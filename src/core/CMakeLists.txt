@@ -53,6 +53,10 @@ add_library(indexed_core STATIC
     platform/WalkBoundary.cpp
     platform/HelperLocator.h
     platform/HelperLocator.cpp
+    platform/HelperControl.h
+    platform/HelperControl.cpp
+    platform/SafePath.h
+    platform/SafePath.cpp
     settings/IniFile.h
     settings/IniFile.cpp
     settings/PathUtils.h

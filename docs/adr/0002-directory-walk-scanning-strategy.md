@@ -44,3 +44,19 @@ Raw filesystem-specific scanning (option c) is explicitly out of scope for v0.1.
 - The walker's correctness (mount-boundary detection, symlink skipping, exclusion pruning)
   is unit-tested against a temp directory tree in `test_WalkScanner`, independent of any
   real filesystem's raw layout.
+
+## Follow-up -- symlinks that appear after a path was recorded (2026-12-31)
+
+Not following symlinks was checked per entry while a folder was listed. The folder itself
+was then opened by path, so whoever can write to its parent could swap it for a symlink in
+between, and the scan went on in the target: 192 times in 11,839 tries (measured), including
+into an Excluded folder. The same swap made Delete Permanently remove another folder's file.
+
+`SafePath` opens folders with `openat2(RESOLVE_NO_SYMLINKS)`, or one component at a time on
+kernels before 5.6. Paths are canonical when they are recorded, so a symlink met later means
+that a folder was replaced, and the path is skipped. The scan, `StatPath`, a folder moved in
+while monitoring and Delete Permanently all use it; Delete then removes the file through the
+folder it opened. An index root the user picks is still resolved once, as before.
+
+Move to Trash goes through Qt, which takes a path. The folder is checked just before, which
+leaves a short moment for a swap; the file then lands in the Trash and can be restored.

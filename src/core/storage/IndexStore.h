@@ -63,7 +63,14 @@ public:
     void SetLastMonitorStop(uint64_t nsSinceEpoch) override;
     uint64_t GetLastMonitorStop() const override;
 
+    // Deleted entries are reclaimed once there are this many and they
+    // outnumber the live ones (docs/adr/0020). Public for the tests.
+    static constexpr size_t kMinDeletedToReclaim = 65'536;
+
 private:
+    // Requires mutex_ held exclusively.
+    void ReclaimDeletedLocked();
+
     IndexPool pool_;
     IndexPool stagingPool_;
     // Guards stagingPool_ only; lock it before mutex_ when taking both.

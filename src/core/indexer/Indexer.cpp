@@ -1,6 +1,7 @@
 #include "indexer/Indexer.h"
 
 #include "indexer/MonitorScope.h"
+#include "settings/PathUtils.h"
 #include "storage/IndexSerializer.h"
 #include <algorithm>
 #include <atomic>
@@ -49,9 +50,14 @@ bool Indexer::StartIndexing(bool force, const ScanOptions& options, const std::s
             if (ageSeconds <= staleThresholdSeconds) {
                 ReportStatus(IndexerState::LoadingIndex, "Loading index from disk", 0,
                              options.rootPaths, ageSeconds);
-                const uint64_t entryCount = result.pool.Count();
+                LeaveOutExcluded(result.pool, options.excludedPaths);
+                const uint64_t leftOut = result.pool.DeletedCount();
+                const uint64_t entryCount = result.pool.Count() - leftOut;
                 store_.LoadPool(std::move(result.pool), result.buildTimestampNs,
                                 result.lastMonitorStopNs);
+                if (leftOut > 0) {
+                    SaveIndex(idxFilePath, result.buildTimestampNs);
+                }
                 ReportStatus(IndexerState::Idle, "Index loaded", entryCount, options.rootPaths,
                              ageSeconds);
                 return true;
@@ -107,6 +113,22 @@ void Indexer::RemovePaths(const std::vector<std::string>& paths) {
     for (const std::string& path : paths) {
         store_.RemoveEntriesUnderPath(path);
     }
+}
+
+bool Indexer::HideFolders(const std::vector<std::string>& folders, const std::string& idxFilePath) {
+    if (folders.empty() || store_.GetBuildTimestamp() == 0) {
+        return false;
+    }
+    RemovePaths(folders);
+    PersistLiveChanges(idxFilePath);
+    return true;
+}
+
+void Indexer::LeaveOutExcluded(IndexPool& pool, const std::vector<std::string>& excludedPaths) {
+    std::vector<std::string> canonical(excludedPaths.size());
+    std::transform(excludedPaths.begin(), excludedPaths.end(), canonical.begin(),
+                   CanonicalizeBestEffort);
+    pool.MarkDeletedUnder(canonical);
 }
 
 void Indexer::PersistIndex(const std::string& idxFilePath, uint64_t nowNs) {

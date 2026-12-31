@@ -106,3 +106,17 @@ extends Ctrl+C to the same file-object payload, records the `flags()` requiremen
   "don't ask again" option should not remove the confirm for the multi-file case.
 - `plan §12.2` gains a Shift+Delete row; `README.md` shortcuts section is updated;
   `CHANGELOG.md` records the fix.
+
+## Follow-up -- file names that aren't text, or don't show (2026-12-31)
+
+A Linux file name is bytes. Converting it to text and back turned a byte that isn't UTF-8
+into U+FFFD, which can be the name of another file, and that is the one Open, Copy and
+Delete then acted on. Names with a newline or a direction override also showed as something
+they are not (`invoice<U+202E>fdp.exe` reads "invoiceexe.pdf").
+
+`PathText` keeps the two uses apart. Paths that travel through Qt carry invalid bytes as
+lone surrogates and come back unchanged; `file://` addresses are built from the bytes. What
+is shown goes through `DisplayPath`: control characters appear as their symbols, direction
+marks, line controls and characters that take no room as `[U+202E]`. Zero-width joiners are left as they are, because Indic
+scripts and emoji use them. Move to Trash refuses a name that isn't UTF-8, since Qt can't
+address it; Delete Permanently works.

@@ -303,7 +303,7 @@ TEST(IndexService, ASettingsChangeCancelsTheRunningScan) {
 
     service.RequestIndexing(true, Roots({"/old"}), 3600, false);
     ASSERT_TRUE(WaitUntil([&] { return scanner.Running() == 1; }));
-    service.RequestSettingsChange({"/old"}, Roots({"/new"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/old"}), Roots({"/new"}), 3600, false);
     ASSERT_TRUE(WaitUntil([&] { return scanner.SawCancel(); }));
     scanner.Release();
     service.Flush();
@@ -325,7 +325,7 @@ TEST(IndexService, SettingsChangeAppliesTheRootDiff) {
     service.Flush();
 
     // Added only: an incremental scan of just the new root, then saved.
-    service.RequestSettingsChange({"/a"}, Roots({"/a", "/b"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a"}), Roots({"/a", "/b"}), 3600, false);
     service.Flush();
     ASSERT_EQ(scanner.ScannedRoots().size(), 2u);
     EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/b"}));
@@ -335,14 +335,14 @@ TEST(IndexService, SettingsChangeAppliesTheRootDiff) {
 
     // Removed only: no scan, entries gone, saved.
     const size_t scansBefore = scanner.ScannedRoots().size();
-    service.RequestSettingsChange({"/a", "/b"}, Roots({"/b"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a", "/b"}), Roots({"/b"}), 3600, false);
     service.Flush();
     EXPECT_EQ(scanner.ScannedRoots().size(), scansBefore);
     EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/b/a.txt", "/b/b.txt"}));
     EXPECT_EQ(IndexSerializer::Load(idx).pool.Count(), 2u);
 
     // Both: a full rebuild on the new roots.
-    service.RequestSettingsChange({"/b"}, Roots({"/c"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/b"}), Roots({"/c"}), 3600, false);
     service.Flush();
     ASSERT_EQ(scanner.ScannedRoots().size(), scansBefore + 1);
     EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/c"}));
@@ -350,6 +350,103 @@ TEST(IndexService, SettingsChangeAppliesTheRootDiff) {
 
     std::lock_guard<std::mutex> lock(recorder.mutex);
     EXPECT_EQ(recorder.changes.back().kind, IndexChange::Kind::SettingsApplied);
+    std::remove(idx.c_str());
+}
+
+// A folder the user excludes must stop showing in results at once, on disk
+// too, without a rebuild; one no longer excluded needs one.
+TEST(IndexService, ANewExclusionAppliesAtOnceAndADroppedOneRebuilds) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    const std::string idx = TempIndexPath("settings_excluded");
+    IndexService service(scanner, store, nullptr, idx, AlwaysSucceeds, recorder.Callbacks(),
+                         FakeClock);
+    const ScanOptions before = Roots({"/s", "/s/private"});
+    ScanOptions after = before;
+    after.excludedPaths = {"/s/private"};
+    service.RequestIndexing(true, before, 3600, false);
+    service.Flush();
+    const size_t scansBefore = scanner.ScannedRoots().size();
+
+    service.RequestSettingsChange(before, after, 3600, false);
+    service.Flush();
+    EXPECT_EQ(scanner.ScannedRoots().size(), scansBefore);
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/a.txt", "/s/b.txt"}));
+    EXPECT_EQ(IndexSerializer::Load(idx).pool.Count(), 2u);
+
+    service.RequestSettingsChange(after, before, 3600, false);
+    service.Flush();
+    EXPECT_EQ(scanner.ScannedRoots().size(), scansBefore + 1);
+    EXPECT_EQ(LivePaths(store).size(), 4u);
+    std::remove(idx.c_str());
+}
+
+// The same change can also need a rebuild, which can be cancelled: the
+// excluded folder is gone all the same.
+TEST(IndexService, ANewExclusionAppliesEvenIfTheRebuildIsCancelled) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    const std::string idx = TempIndexPath("settings_excluded_cancelled");
+    {
+        IndexService service(scanner, store, nullptr, idx, AlwaysSucceeds, recorder.Callbacks(),
+                             FakeClock);
+        const ScanOptions before = Roots({"/s", "/s/private"});
+        service.RequestIndexing(true, before, 3600, false);
+        service.Flush();
+        ScanOptions after = Roots({"/s", "/new"});
+        after.excludedPaths = {"/s/private"};
+        scanner.Hold();
+        service.RequestSettingsChange(before, after, 3600, false);
+        ASSERT_TRUE(WaitUntil([&] { return scanner.Running() == 1; }));
+        // Built, then this one: the results on screen are refreshed already.
+        EXPECT_EQ(recorder.ChangeCount(), 2u);
+    }  // the app closes: Shutdown cancels the rebuild
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/a.txt", "/s/b.txt"}));
+    EXPECT_EQ(IndexSerializer::Load(idx).pool.Count(), 2u);
+    std::remove(idx.c_str());
+}
+
+// Excluding a folder while the first scan runs, then closing the app: an empty
+// index saved here would pass for a complete one at the next start.
+TEST(IndexService, ANewExclusionDuringTheFirstScanSavesNoEmptyIndex) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    const std::string idx = TempIndexPath("settings_excluded_first");
+    std::remove(idx.c_str());
+    {
+        IndexService service(scanner, store, nullptr, idx, AlwaysSucceeds, recorder.Callbacks(),
+                             FakeClock);
+        const ScanOptions before = Roots({"/s", "/s/private"});
+        ScanOptions after = before;
+        after.excludedPaths = {"/s/private"};
+        scanner.Hold();
+        service.RequestIndexing(false, before, 3600, false);
+        ASSERT_TRUE(WaitUntil([&] { return scanner.Running() == 1; }));
+        service.RequestSettingsChange(before, after, 3600, false);
+        ASSERT_TRUE(WaitUntil([&] { return scanner.ScannedRoots().size() == 2; }));
+    }
+    EXPECT_FALSE(IndexSerializer::Load(idx).success);
+    EXPECT_EQ(recorder.ChangeCount(), 0u);
+}
+
+// The root helper can save once more before it reads a new exclusion.
+TEST(IndexService, AReloadLeavesOutExcludedFolders) {
+    HeldScanner scanner;
+    IndexStore store;
+    Recorder recorder;
+    const std::string idx = TempIndexPath("reload_excluded");
+    IndexPool pool;
+    pool.AddEntry(MakeEntry("/s/a.txt"));
+    pool.AddEntry(MakeEntry("/s/private/x.txt"));
+    ASSERT_TRUE(IndexSerializer::Save(idx, pool, FakeClock(), 0));
+    IndexService service(scanner, store, nullptr, idx, AlwaysSucceeds, recorder.Callbacks(),
+                         FakeClock);
+    service.RequestReload({"/s/private"});
+    service.Flush();
+    EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/a.txt"}));
     std::remove(idx.c_str());
 }
 
@@ -366,14 +463,14 @@ TEST(IndexService, RemovingOneOfTwoNestedRootsRebuildsTheOther) {
     service.RequestIndexing(true, Roots({"/s", "/s/m"}), 3600, false);
     service.Flush();
 
-    service.RequestSettingsChange({"/s", "/s/m"}, Roots({"/s/m"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/s", "/s/m"}), Roots({"/s/m"}), 3600, false);
     service.Flush();
     EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/s/m"}));
     EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/m/a.txt", "/s/m/b.txt"}));
 
-    service.RequestSettingsChange({"/s/m"}, Roots({"/s", "/s/m"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/s/m"}), Roots({"/s", "/s/m"}), 3600, false);
     service.Flush();
-    service.RequestSettingsChange({"/s", "/s/m"}, Roots({"/s"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/s", "/s/m"}), Roots({"/s"}), 3600, false);
     service.Flush();
     EXPECT_EQ(scanner.ScannedRoots().back(), (std::vector<std::string>{"/s"}));
     EXPECT_EQ(LivePaths(store), (std::vector<std::string>{"/s/a.txt", "/s/b.txt"}));
@@ -751,7 +848,7 @@ TEST(IndexService, AFileRemovedDuringASettingsChangeFullRebuildStaysRemoved) {
     service.Flush();
 
     scanner.Hold();
-    service.RequestSettingsChange({"/old"}, Roots({"/new"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/old"}), Roots({"/new"}), 3600, false);
     ASSERT_TRUE(WaitUntil([&] { return scanner.Running() == 1; }));  // /new/a.txt already seen
 
     service.RequestFileOperations({{FileOperation::Type::MoveToTrash, "/new/a.txt"}});
@@ -870,10 +967,10 @@ TEST(IndexService, ASettingsChangeCancelledBeforeItRanIsNotLost) {
     service.Flush();
 
     store.holdRemovals_.store(true);
-    service.RequestSettingsChange({"/a", "/b"}, Roots({"/a"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a", "/b"}), Roots({"/a"}), 3600, false);
     ASSERT_TRUE(WaitUntil([&] { return store.removals_.load() == 1; }));
-    service.RequestSettingsChange({"/a"}, Roots({"/a", "/c"}), 3600, false);
-    service.RequestSettingsChange({"/a", "/c"}, Roots({"/a", "/c", "/d"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a"}), Roots({"/a", "/c"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a", "/c"}), Roots({"/a", "/c", "/d"}), 3600, false);
     store.holdRemovals_.store(false);
     service.Flush();
 
@@ -895,10 +992,10 @@ TEST(IndexService, ARebuildCancelledBeforeItRanForcesAFullRebuildNext) {
     service.Flush();
 
     store.holdRemovals_.store(true);
-    service.RequestSettingsChange({"/a", "/x"}, Roots({"/a"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a", "/x"}), Roots({"/a"}), 3600, false);
     ASSERT_TRUE(WaitUntil([&] { return store.removals_.load() == 1; }));
     service.RequestIndexing(true, Roots({"/a"}), 3600, false);
-    service.RequestSettingsChange({"/a"}, Roots({"/a", "/b"}), 3600, false);
+    service.RequestSettingsChange(Roots({"/a"}), Roots({"/a", "/b"}), 3600, false);
     store.holdRemovals_.store(false);
     service.Flush();
 

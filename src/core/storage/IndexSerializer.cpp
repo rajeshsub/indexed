@@ -11,6 +11,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <type_traits>
 
 namespace indexed {
@@ -53,6 +55,18 @@ bool ReadValue(const std::vector<char>& buffer, size_t& offset, T& value) {
     std::memcpy(&value, buffer.data() + offset, sizeof(T));
     offset += sizeof(T);
     return true;
+}
+
+// Without a bound, a file could make the root helper use up the machine's
+// memory: at no cost in disk space if it is sparse, or by unpacking into many
+// times its own size.
+uint64_t DefaultMaxMemoryBytes() {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || pageSize <= 0) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(pageSize) / 2;
 }
 
 }  // namespace
@@ -172,13 +186,28 @@ bool IndexSerializer::WriteFileAtomically(const std::string& filepath,
 }
 
 IndexSerializer::LoadResult IndexSerializer::Load(const std::string& filepath) {
+    return Load(filepath, DefaultMaxMemoryBytes());
+}
+
+IndexSerializer::LoadResult IndexSerializer::Load(const std::string& filepath,
+                                                  uint64_t maxMemoryBytes) {
+    try {
+        return LoadChecked(filepath, maxMemoryBytes);
+    } catch (const std::bad_alloc&) {
+        return {};  // no memory for it now: a rescan replaces it
+    }
+}
+
+IndexSerializer::LoadResult IndexSerializer::LoadChecked(const std::string& filepath,
+                                                         uint64_t maxMemoryBytes) {
     std::ifstream in(filepath, std::ios::binary | std::ios::ate);
     if (!in) {
         return {};
     }
 
     const std::streamoff fileSize = in.tellg();
-    if (fileSize < 0) {
+    // The file and a copy of its paths are in memory at the same time.
+    if (fileSize < 0 || static_cast<uint64_t>(fileSize) > maxMemoryBytes / 2) {
         return {};
     }
     in.seekg(0, std::ios::beg);
@@ -227,6 +256,9 @@ IndexSerializer::LoadResult IndexSerializer::Load(const std::string& filepath) {
     }
     std::vector<EntryMeta> meta;
     meta.reserve(entryCount);
+    // Each entry has path bytes of its own. Entries sharing them would let a
+    // small file unpack into one lowercase name each, gigabytes in all.
+    uint64_t pathBytesLeft = pathPoolSize;
     for (uint64_t i = 0; i < entryCount; ++i) {
         EntryMeta entry;
         if (!ReadValue(buffer, offset, entry.size) ||
@@ -238,9 +270,10 @@ IndexSerializer::LoadResult IndexSerializer::Load(const std::string& filepath) {
             return {};
         }
         if (entry.pathOffset > pathPoolSize || entry.pathLen > pathPoolSize - entry.pathOffset ||
-            entry.nameStart > entry.pathLen) {
+            entry.nameStart > entry.pathLen || entry.pathLen > pathBytesLeft) {
             return {};
         }
+        pathBytesLeft -= entry.pathLen;
         meta.push_back(entry);
     }
 
@@ -250,6 +283,10 @@ IndexSerializer::LoadResult IndexSerializer::Load(const std::string& filepath) {
     }
 
     if (offset != buffer.size()) {
+        return {};
+    }
+    std::vector<char>().swap(buffer);  // free it before the pool is built
+    if (IndexPool::MemoryToLoad(meta, pathPool) > maxMemoryBytes) {
         return {};
     }
 

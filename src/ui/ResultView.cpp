@@ -14,6 +14,7 @@
 #include <QScrollBar>
 #include <QUrl>
 
+#include "ui/PathText.h"
 #include <algorithm>
 #include <iterator>
 #include <vector>
@@ -38,7 +39,7 @@ QMimeData* BuildFileMimeData(const QStringList& paths, FileTransfer transfer) {
     QList<QUrl> urls;
     urls.reserve(paths.size());
     std::transform(paths.cbegin(), paths.cend(), std::back_inserter(urls),
-                   [](const QString& path) { return QUrl::fromLocalFile(path); });
+                   [](const QString& path) { return FileUrlFromPath(PathFromQString(path)); });
     mime->setUrls(urls);
     mime->setText(paths.join('\n'));
 
@@ -46,7 +47,7 @@ QMimeData* BuildFileMimeData(const QStringList& paths, FileTransfer transfer) {
         QByteArray gnome = transfer == FileTransfer::Cut ? "cut" : "copy";
         for (const QUrl& url : urls) {
             gnome += '\n';
-            gnome += url.toString().toUtf8();
+            gnome += url.toEncoded();
         }
         mime->setData("x-special/gnome-copied-files", gnome);
     }
@@ -106,12 +107,7 @@ QString ResultView::FullPathForRow(int row) const {
     if (model_ == nullptr || row < 0 || row >= model_->rowCount()) {
         return {};
     }
-    const DisplayEntry& entry = model_->EntryAt(row);
-    QString dir = QString::fromStdString(entry.parentDir);
-    if (!dir.endsWith('/')) {
-        dir += '/';
-    }
-    return dir + QString::fromStdString(entry.name);
+    return PathToQString(model_->FullPath(row));
 }
 
 QStringList ResultView::SelectedFullPaths() const {
@@ -414,7 +410,7 @@ void ResultView::CopySelectedFilenamesToClipboard() const {
     QStringList names;
     names.reserve(rows.size());
     for (const QModelIndex& index : rows) {
-        names.append(QString::fromStdString(model_->EntryAt(index.row()).name));
+        names.append(PathToQString(model_->EntryAt(index.row()).name));
     }
     if (!names.isEmpty()) {
         QApplication::clipboard()->setText(names.join('\n'));

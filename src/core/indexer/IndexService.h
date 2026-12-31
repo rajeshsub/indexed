@@ -84,11 +84,12 @@ public:
     void RequestIndexing(bool force, ScanOptions options, uint64_t staleThresholdSeconds,
                          bool monitorAfter);
 
-    // Applies a change of indexed roots: roots only added -> incremental add;
-    // only removed -> incremental remove; both -> full rebuild. The index is
-    // saved either way, and monitoring restarted on the new roots if
-    // monitorAfter.
-    void RequestSettingsChange(std::vector<std::string> oldRoots, ScanOptions newOptions,
+    // Applies a change of indexed roots or Excluded folders: roots only added
+    // -> incremental add; only removed -> incremental remove; both, or a
+    // folder no longer excluded -> full rebuild. A newly excluded folder's
+    // entries are removed at once. The index is saved after any change, and
+    // monitoring restarted on the new options if monitorAfter.
+    void RequestSettingsChange(ScanOptions oldOptions, ScanOptions newOptions,
                                uint64_t staleThresholdSeconds, bool monitorAfter);
 
     // The Automatic Reindex while the app keeps running (docs/adr/0015): a
@@ -101,7 +102,7 @@ public:
     // Loads the index file written by the elevated helper and swaps it in.
     // Requests arriving while one is queued or running cause at most one
     // more load. A missing or invalid file leaves the live index untouched.
-    void RequestReload();
+    void RequestReload(std::vector<std::string> excludedPaths = {});
 
     // Runs the operations on the file-operations thread, removes every
     // successful path from the index, then reports once for the batch.
@@ -133,7 +134,7 @@ private:
     void RunIndexing(bool force, const ScanOptions& options, uint64_t staleThresholdSeconds,
                      bool monitorAfter, const std::shared_ptr<std::atomic<bool>>& cancel,
                      bool reportBusy);
-    void RunSettingsChange(const std::vector<std::string>& oldRoots, const ScanOptions& newOptions,
+    void RunSettingsChange(const ScanOptions& oldOptions, const ScanOptions& newOptions,
                            uint64_t staleThresholdSeconds, bool monitorAfter,
                            const std::shared_ptr<std::atomic<bool>>& cancel);
     void RunReload();
@@ -159,6 +160,7 @@ private:
     std::deque<std::function<void()>> commands_;
     std::vector<std::shared_ptr<std::atomic<bool>>> scanCancels_;
     bool reloadQueued_ = false;
+    std::vector<std::string> reloadExcludedPaths_;  // the latest request's
     bool shuttingDown_ = false;
     // Rebuild/Settings commands requested but not yet finished; worker-side
     // flag for whether "busy" has been reported.

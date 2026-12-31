@@ -3,9 +3,11 @@
 #include "indexer/IFileSystemScanner.h"
 #include "storage/IndexPool.h"
 #include "storage/IndexStore.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -227,10 +229,10 @@ TEST(IndexStore, LastMonitorStopRoundTrips) {
 TEST(IndexStore, RepeatedCreateRenameDeleteChurnAccumulatesTombstonesNotLiveGrowth) {
     // Simulates sustained high-churn activity (repeated create/rename/delete
     // of what a user experiences as "one file") without an intervening
-    // rebuild: ADR 0007's rebuild-only reclamation policy means Count() (the
-    // pool's total entry count, live + tombstoned) is expected to grow
-    // unboundedly here -- that's the documented trade-off, not a bug. Live,
-    // non-deleted entries must still stay at exactly one throughout.
+    // rebuild: Count() (the pool's total entry count, live + tombstoned)
+    // grows until kMinDeletedToReclaim, far above this test, is reached
+    // (docs/adr/0020). Live, non-deleted entries must still stay at exactly
+    // one throughout.
     IndexStore store;
     store.BeginWrite();
     store.EndWrite();
@@ -342,4 +344,56 @@ TEST(IndexStore, StagingARebuildDoesNotTakeTheSearchLock) {
     store.EndWrite();
     EXPECT_TRUE(store.GetPool().FindByPath("/d/new.txt").has_value());
     EXPECT_FALSE(store.GetPool().FindByPath("/d/live.txt").has_value());
+}
+
+// A program that keeps making and deleting files must not grow the index for
+// as long as the app stays open (docs/adr/0020).
+TEST(IndexStore, DeletedEntriesAreReclaimedOnceTheyOutnumberTheLiveOnes) {
+    IndexStore store;
+    store.ApplyAdd(MakeEntry("Keep.txt", "/home/user/Keep.txt", 7, 9, 3));
+    size_t largest = 0;
+    for (size_t i = 0; i < 3 * IndexStore::kMinDeletedToReclaim; ++i) {
+        const std::string path = "/tmp/churn" + std::to_string(i);
+        store.ApplyAdd(MakeEntry(path.substr(5), path));
+        store.ApplyRemove(path);
+        largest = std::max(largest, store.GetPool().Count());
+    }
+    EXPECT_LE(largest, IndexStore::kMinDeletedToReclaim + 1);
+
+    const std::optional<size_t> kept = store.GetPool().FindByPath("/home/user/Keep.txt");
+    ASSERT_TRUE(kept.has_value());
+    const auto entry = store.GetPool().GetEntry(*kept);
+    EXPECT_EQ(entry.name, "Keep.txt");
+    EXPECT_EQ(entry.nameLower, "keep.txt");
+    EXPECT_EQ(entry.size, 7u);
+    EXPECT_EQ(entry.lastModified, 9u);
+    EXPECT_EQ(entry.attributes, 3u);
+    EXPECT_EQ(entry.nameTokenSpans.size(), 2u);
+    EXPECT_FALSE(store.GetPool().FindByPath("/tmp/churn0").has_value());
+}
+
+// Copying a large live index for each small batch of deletions would stall
+// searches, so deletions wait until they outnumber what is kept.
+TEST(IndexStore, FewDeletionsInALargeIndexAreNotReclaimed) {
+    IndexStore store;
+    const size_t live = IndexStore::kMinDeletedToReclaim + 10;
+    for (size_t i = 0; i < live; ++i) {
+        store.ApplyAdd(MakeEntry("k", "/keep/" + std::to_string(i)));
+        store.ApplyAdd(MakeEntry("g", "/gone/" + std::to_string(i)));
+    }
+    store.ApplyAdd(MakeEntry("k", "/keep/last"));
+    store.RemoveEntriesUnderPath("/gone");
+    EXPECT_EQ(store.GetPool().Count(), 2 * live + 1);
+
+    store.ApplyRemove("/keep/0");
+    EXPECT_EQ(store.GetPool().Count(), live);
+    EXPECT_EQ(store.GetPool().DeletedCount(), 0u);
+}
+
+TEST(IndexStore, RemovingTheRootFolderRemovesEverything) {
+    IndexStore store;
+    store.ApplyAdd(MakeEntry("a", "/home/a"));
+    store.ApplyAdd(MakeEntry("b", "/b"));
+    store.RemoveEntriesUnderPath("/");
+    EXPECT_EQ(store.GetPool().DeletedCount(), 2u);
 }

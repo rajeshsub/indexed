@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(indexed VERSION 0.6.0 LANGUAGES CXX)
+project(indexed VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,9 @@ if(ENABLE_ASAN)
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address)
 endif()
+
+# ---------- Hardening: also before FetchContent, so it covers third-party code ----------
+include(cmake/Hardening.cmake)
 
 # ---------- Third-party via FetchContent (docs/adr/0004) ----------
 # NOTE: strict warnings are applied only to our own targets (cmake/CompilerWarnings.cmake),
@@ -45,7 +48,7 @@ FetchContent_MakeAvailable(googletest)
 FetchContent_Declare(
     absl
     GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
-    GIT_TAG        4447c7562e3bc702ade25105912dce503f0c4010 # 20240722.0
+    GIT_TAG        216a6bed75c9ec254ae0e5af537e5b9635b45191 # 20240722.2
     # Our own code includes abseil headers (storage/IndexPool.h); SYSTEM keeps
     # them out of our -Wpedantic -Werror, which they don't satisfy.
     SYSTEM

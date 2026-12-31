@@ -116,10 +116,20 @@ public:
     // monitoring first).
     void PersistIndex(const std::string& idxFilePath, uint64_t nowNs);
 
+    // Takes `folders` (canonical), just excluded by the user, out of the index
+    // and its file at once, ahead of any rebuild. Does nothing and returns
+    // false when no index was built or loaded yet: saving then would put an
+    // empty index in place of the user's.
+    bool HideFolders(const std::vector<std::string>& folders, const std::string& idxFilePath);
+
+    // Drops what the user excludes from an index read from a file, which can be
+    // older than the last change to Excluded folders.
+    static void LeaveOutExcluded(IndexPool& pool, const std::vector<std::string>& excludedPaths);
+
     // Saves the store's current pool to idxFilePath keeping its existing
     // build timestamp, so live-monitoring changes reach the file without
     // making the index look freshly built: the index age is what triggers
-    // the periodic full rebuild that clears tombstones (docs/adr/0007).
+    // the periodic full rebuild.
     // Safe to call while live monitoring is mutating the store.
     // Returns false if the save failed, so the caller can retry.
     bool PersistLiveChanges(const std::string& idxFilePath);

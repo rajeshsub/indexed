@@ -155,8 +155,8 @@ Decided with the developer in a `/grill-me` round on 2026-12-09: **b** in each t
   share, the other roots' watchers give back the rest on their next pass (within
   150 ms). While coverage is partial, the watched-folder count is reported again when it
   changes, at most once a second.
-- Fewer events means fewer tombstones between rebuilds (ADR-0007's reclamation policy is
-  unchanged: rebuild only).
+- Fewer events means fewer tombstones between rebuilds (reclaimed by a rebuild only, as in
+  ADR-0007, until ADR-0020).
 
 ## How this is checked
 

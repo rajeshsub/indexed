@@ -11,7 +11,7 @@
         {
           "package": {
             "name": "https://github.com/abseil/abseil-cpp",
-            "commit": "4447c7562e3bc702ade25105912dce503f0c4010"
+            "commit": "216a6bed75c9ec254ae0e5af537e5b9635b45191"
           }
         },
         {

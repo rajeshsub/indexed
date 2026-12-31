@@ -2,6 +2,7 @@
 
 #include <QColor>
 
+#include "ui/PathText.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -97,9 +98,9 @@ QVariant ResultModel::data(const QModelIndex& index, int role) const {
     if (role == Qt::DisplayRole) {
         switch (index.column()) {
             case kName:
-                return QString::fromStdString(entry.name);
+                return DisplayPath(entry.name);
             case kPath:
-                return QString::fromStdString(entry.parentDir);
+                return DisplayPath(entry.parentDir);
             case kSize:
                 return QString::fromStdString(entry.sizeText);
             case kDateModified:

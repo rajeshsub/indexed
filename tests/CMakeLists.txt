@@ -22,7 +22,10 @@ add_executable(indexed_tests
     test_ReindexSchedule.cpp
     test_FanotifyMonitor.cpp
     test_Elevation.cpp
+    test_HelperControl.cpp
     test_HelperLocator.cpp
+    test_RootsDiff.cpp
+    test_SafePath.cpp
     test_HelperElevated.cpp
     test_MountEnumerator.cpp
     test_IniFile.cpp
@@ -88,6 +91,7 @@ function(indexed_add_qtest name)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endfunction()
 
+indexed_add_qtest(test_PathText)
 indexed_add_qtest(test_ResultModel)
 indexed_add_qtest(test_ResultView)
 indexed_add_qtest(test_SearchCoordinator)

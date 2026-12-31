@@ -691,3 +691,67 @@ TEST(WalkScanner, ManySubfoldersAreStillWalkedOnSeveralThreads) {
     EXPECT_EQ(sink.Total(), 200u * 21u);
     EXPECT_GT(sink.Threads().size(), 1u);
 }
+
+// Someone who can write to an indexed folder swaps a subfolder for a link
+// while the scan runs. Following it would index a place the user excluded or
+// never chose, and as the root helper, one they may not even read.
+TEST(WalkScanner, FolderReplacedByALinkDuringTheScanIsNotFollowed) {
+    indexed::testing::ScratchDir scratch("walkswap");
+    const std::string root = scratch.Path() + "/root";
+    fs::create_directories(root + "/sub/deep");
+    fs::create_directories(scratch.Path() + "/secret/deep");
+    std::ofstream(scratch.Path() + "/secret/secret.txt") << "x";
+    std::ofstream(scratch.Path() + "/secret/deep/secret.txt") << "x";
+
+    ScanOptions options;
+    options.rootPaths = {root};
+    CollectingSink sink;
+    std::atomic<bool> cancel{false};
+    std::once_flag swapped;
+    WalkScanner().Scan(
+        options,
+        [&](const FileEntry& entry) {
+            sink.OnEntry(entry);
+            // Reported while its parent is being listed, before it is opened.
+            if (entry.path == root + "/sub") {
+                std::call_once(swapped, [&]() {
+                    fs::rename(root + "/sub", scratch.Path() + "/moved");
+                    fs::create_directory_symlink(scratch.Path() + "/secret", root + "/sub");
+                });
+            }
+        },
+        [&](uint64_t found, const std::string& dir) { sink.OnProgress(found, dir); }, cancel);
+
+    EXPECT_TRUE(sink.Contains(root + "/sub"));
+    EXPECT_FALSE(sink.AnyPathStartsWith(root + "/sub/"));
+}
+
+TEST(WalkScanner, StatPathThroughAFolderReplacedByALinkReturnsNothing) {
+    indexed::testing::ScratchDir scratch("statswap");
+    fs::create_directories(scratch.Path() + "/real");
+    std::ofstream(scratch.Path() + "/real/f.txt") << "x";
+    fs::create_directory_symlink(scratch.Path() + "/real", scratch.Path() + "/link");
+
+    WalkScanner scanner;
+    EXPECT_TRUE(scanner.StatPath(scratch.Path() + "/real/f.txt").has_value());
+    EXPECT_FALSE(scanner.StatPath(scratch.Path() + "/link/f.txt").has_value());
+}
+
+// As for a folder moved in while monitoring: by the time it is walked it may
+// be a link.
+TEST(WalkScanner, UnselectedRootThatIsALinkIsNotWalked) {
+    indexed::testing::ScratchDir scratch("rootswap");
+    fs::create_directories(scratch.Path() + "/real");
+    std::ofstream(scratch.Path() + "/real/f.txt") << "x";
+    fs::create_directory_symlink(scratch.Path() + "/real", scratch.Path() + "/link");
+
+    ScanOptions options;
+    options.rootPaths = {scratch.Path() + "/link"};
+    options.rootsAreSelected = false;
+    CollectingSink sink;
+    std::atomic<bool> cancel{false};
+    WalkScanner().Scan(
+        options, [&](const FileEntry& entry) { sink.OnEntry(entry); },
+        [](uint64_t, const std::string&) {}, cancel);
+    EXPECT_EQ(sink.Count(), 0u);
+}

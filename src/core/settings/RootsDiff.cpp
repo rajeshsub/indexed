@@ -1,8 +1,21 @@
 #include "settings/RootsDiff.h"
 
+#include "settings/PathUtils.h"
+#include <algorithm>
+#include <iterator>
 #include <unordered_set>
 
 namespace indexed {
+
+namespace {
+
+std::vector<std::string> Canonical(const std::vector<std::string>& paths) {
+    std::vector<std::string> canonical(paths.size());
+    std::transform(paths.begin(), paths.end(), canonical.begin(), CanonicalizeBestEffort);
+    return canonical;
+}
+
+}  // namespace
 
 bool RootsDiff::bothChanged() const {
     return !added.empty() && !removed.empty();
@@ -24,6 +37,26 @@ RootsDiff DiffRoots(const std::vector<std::string>& oldRoots,
             diff.removed.push_back(root);
         }
     }
+    return diff;
+}
+
+ExclusionsDiff DiffExclusions(const std::vector<std::string>& oldExcluded,
+                              const std::vector<std::string>& newExcluded,
+                              const std::vector<std::string>& roots) {
+    const std::vector<std::string> before = Canonical(oldExcluded);
+    const std::vector<std::string> after = Canonical(newExcluded);
+    const std::vector<std::string> canonicalRoots = Canonical(roots);
+
+    ExclusionsDiff diff;
+    std::copy_if(after.begin(), after.end(), std::back_inserter(diff.hidden),
+                 [&](const std::string& path) { return !IsPathExcluded(path, before); });
+    diff.reveals = std::any_of(before.begin(), before.end(), [&](const std::string& path) {
+        return !IsPathExcluded(path, after) &&
+               std::any_of(
+                   canonicalRoots.begin(), canonicalRoots.end(), [&](const std::string& root) {
+                       return IsPathUnderOrEqual(path, root) || IsPathUnderOrEqual(root, path);
+                   });
+    });
     return diff;
 }
 

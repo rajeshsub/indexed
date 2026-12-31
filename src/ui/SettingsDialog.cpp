@@ -12,6 +12,8 @@
 #include <QVBoxLayout>
 
 #include "settings/PathUtils.h"
+#include "ui/PathList.h"
+#include "ui/PathText.h"
 #include <algorithm>
 
 namespace indexed {
@@ -22,15 +24,6 @@ namespace {
 // but the field would otherwise be blank/invalid (mirrors winindex's
 // kReindexDefaultHours fallback).
 constexpr int kDefaultReindexHours = 48;
-
-std::vector<std::string> ListWidgetItems(const QListWidget* list) {
-    std::vector<std::string> items;
-    items.reserve(static_cast<size_t>(list->count()));
-    for (int i = 0; i < list->count(); ++i) {
-        items.push_back(list->item(i)->text().toStdString());
-    }
-    return items;
-}
 
 }  // namespace
 
@@ -55,7 +48,7 @@ void SettingsDialog::BuildUi() {
     pathList_->setObjectName(QStringLiteral("pathList"));
     pathList_->setSelectionMode(QAbstractItemView::SingleSelection);
     for (const auto& root : initial_.selectedRoots) {
-        pathList_->addItem(QString::fromStdString(root));
+        AddPathItem(pathList_, root);
     }
     pathsLayout->addWidget(pathList_);
 
@@ -118,7 +111,7 @@ void SettingsDialog::BuildUi() {
     excludedList_->setObjectName(QStringLiteral("excludedList"));
     excludedList_->setSelectionMode(QAbstractItemView::SingleSelection);
     for (const auto& path : initial_.excludedPaths) {
-        excludedList_->addItem(QString::fromStdString(path));
+        AddPathItem(excludedList_, path);
     }
     excludedLayout->addWidget(excludedList_);
 
@@ -155,8 +148,8 @@ void SettingsDialog::accept() {
     // Normalized as Settings stores them. Nested entries are kept: whether
     // one is redundant depends on what is mounted when indexing runs, and is
     // worked out there, off the UI thread (docs/adr/0017).
-    result_.selectedRoots = NormalizeRoots(ListWidgetItems(pathList_));
-    result_.excludedPaths = ListWidgetItems(excludedList_);
+    result_.selectedRoots = NormalizeRoots(PathsInList(pathList_));
+    result_.excludedPaths = PathsInList(excludedList_);
 
     if (manualOnlyCheck_->isChecked()) {
         result_.reindexIntervalHours = 0;
@@ -185,11 +178,11 @@ void SettingsDialog::OnAddPath() {
         return;
     }
     for (int i = 0; i < pathList_->count(); ++i) {
-        if (pathList_->item(i)->text() == folder) {
+        if (PathOfItem(pathList_->item(i)) == PathFromQString(folder)) {
             return;  // already present
         }
     }
-    pathList_->addItem(folder);
+    AddPathItem(pathList_, PathFromQString(folder));
 }
 
 void SettingsDialog::OnRemovePath() {
@@ -204,7 +197,7 @@ void SettingsDialog::OnAddExcluded() {
     if (folder.isEmpty()) {
         return;
     }
-    excludedList_->addItem(folder);
+    AddPathItem(excludedList_, PathFromQString(folder));
 }
 
 void SettingsDialog::OnRemoveExcluded() {

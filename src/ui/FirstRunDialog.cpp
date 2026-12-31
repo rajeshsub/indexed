@@ -13,6 +13,8 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
+#include "ui/PathList.h"
+#include "ui/PathText.h"
 namespace indexed {
 
 FirstRunDialog::FirstRunDialog(std::vector<MountInfo> mounts, std::string homeDir,
@@ -25,7 +27,7 @@ FirstRunDialog::FirstRunDialog(std::vector<MountInfo> mounts, std::string homeDi
     PreselectMounts();
 
     for (const std::string& path : defaultExcludedPaths) {
-        excludedList_->addItem(QString::fromStdString(path));
+        AddPathItem(excludedList_, path);
     }
 }
 
@@ -96,16 +98,15 @@ void FirstRunDialog::BuildUi() {
 
 void FirstRunDialog::PopulateMountList() {
     for (const MountInfo& mount : mounts_) {
-        QString display = QString::fromStdString(mount.mountPoint);
+        QString display = DisplayPath(mount.mountPoint);
         if (!mount.label.empty()) {
-            display +=
-                QStringLiteral(" (") + QString::fromStdString(mount.label) + QStringLiteral(")");
+            display += QStringLiteral(" (") + DisplayPath(mount.label) + QStringLiteral(")");
         }
 
         auto* item = new QListWidgetItem(display);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(Qt::Unchecked);
-        item->setData(Qt::UserRole, QString::fromStdString(mount.mountPoint));
+        item->setData(Qt::UserRole, PathToQString(mount.mountPoint));
         mountList_->addItem(item);
     }
 }
@@ -135,7 +136,7 @@ void FirstRunDialog::PreselectMounts() {
 
     for (int i = 0; i < mountList_->count(); ++i) {
         QListWidgetItem* item = mountList_->item(i);
-        const std::string mountPoint = item->data(Qt::UserRole).toString().toStdString();
+        const std::string mountPoint = PathOfItem(item);
         // Pre-select only the mount containing $HOME (longest-prefix match),
         // per indexed-plan.md §19. When there is no separate /home mount this
         // is "/" itself; when there is, "/" stays unchecked -- pre-checking it
@@ -154,7 +155,7 @@ FirstRunResult FirstRunDialog::Result() const {
     for (int i = 0; i < mountList_->count(); ++i) {
         const QListWidgetItem* item = mountList_->item(i);
         if (item->checkState() == Qt::Checked) {
-            result.selectedRoots.push_back(item->data(Qt::UserRole).toString().toStdString());
+            result.selectedRoots.push_back(PathOfItem(item));
         }
     }
 
@@ -166,9 +167,7 @@ FirstRunResult FirstRunDialog::Result() const {
         result.reindexIntervalHours = isDays ? value * 24 : value;
     }
 
-    for (int i = 0; i < excludedList_->count(); ++i) {
-        result.excludedPaths.push_back(excludedList_->item(i)->text().toStdString());
-    }
+    result.excludedPaths = PathsInList(excludedList_);
 
     return result;
 }
@@ -186,7 +185,7 @@ void FirstRunDialog::OnManualOnlyToggled(bool checked) {
 void FirstRunDialog::OnAddExcludedFolder() {
     const QString dir = PickFolder();
     if (!dir.isEmpty()) {
-        excludedList_->addItem(dir);
+        AddPathItem(excludedList_, PathFromQString(dir));
     }
 }
 

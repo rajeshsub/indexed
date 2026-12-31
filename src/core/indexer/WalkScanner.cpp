@@ -7,6 +7,7 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+#include "platform/SafePath.h"
 #include "platform/WalkBoundary.h"
 #include "settings/PathUtils.h"
 #include <algorithm>
@@ -140,7 +141,10 @@ void ProcessDirectory(const DirJob& job, const std::vector<std::string>& exclude
                       DirectoryQueue& queue, const ScanCallback& onEntry,
                       const ProgressCallback& onProgress, std::atomic<uint64_t>& filesFound,
                       const std::atomic<bool>& cancelToken, const std::function<void()>& onQueued) {
-    int fd = open(job.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // Queued by path a while ago: if a folder on the way has been replaced by
+    // a link since, following it would list a place the user never chose, or
+    // excluded.
+    int fd = OpenDirectoryNoSymlinks(job.path);
     if (fd < 0) {
         return;
     }
@@ -217,7 +221,10 @@ void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
     // (indexed-plan.md §7.1, §18). One on another mount (/home inside /) is
     // kept and walked on its own. CollapseRedundantRoots already
     // canonicalizes each survivor.
-    std::vector<std::string> canonicalRoots = CollapseRedundantRoots(options.rootPaths);
+    // A folder reported by live monitoring is canonical already, and resolving
+    // it again could follow a link put there since.
+    const std::vector<std::string> canonicalRoots =
+        options.rootsAreSelected ? CollapseRedundantRoots(options.rootPaths) : options.rootPaths;
 
     std::vector<std::string> excludedNormalized(options.excludedPaths.size());
     std::transform(options.excludedPaths.begin(), options.excludedPaths.end(),
@@ -282,9 +289,23 @@ void WalkScanner::Scan(const ScanOptions& options, ScanCallback onEntry,
 }
 
 std::optional<FileEntry> WalkScanner::StatPath(const std::string& path) const {
+    // Through the parent, so a parent folder replaced by a link is refused.
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::string name = path.substr(slash + 1);
+    const int parentFd = OpenDirectoryNoSymlinks(slash == 0 ? "/" : path.substr(0, slash), O_PATH);
+    if (parentFd < 0) {
+        return std::nullopt;
+    }
     struct statx stx{};
-    if (statx(AT_FDCWD, path.c_str(), AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW,
-              STATX_SIZE | STATX_MTIME | STATX_TYPE | STATX_MODE, &stx) != 0) {
+    // An empty name is "/" itself (its parent is "/").
+    const int statxRc =
+        statx(parentFd, name.empty() ? "." : name.c_str(), AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW,
+              STATX_SIZE | STATX_MTIME | STATX_TYPE | STATX_MODE, &stx);
+    close(parentFd);
+    if (statxRc != 0) {
         return std::nullopt;
     }
     if (S_ISLNK(stx.stx_mode)) {

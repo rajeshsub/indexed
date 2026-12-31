@@ -47,6 +47,10 @@ add_library(indexed_ui_widgets STATIC
     SettingsDialog.cpp
     IndexFileWatcher.h
     IndexFileWatcher.cpp
+    PathList.h
+    PathList.cpp
+    PathText.h
+    PathText.cpp
     UiStallDetector.h
     UiStallDetector.cpp
     AppIdentity.h

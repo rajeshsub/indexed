@@ -50,6 +50,9 @@ fanotify→inotify→rescan selection chain already handles this.
 
 ## Decision -- control channel
 
+*Superseded by ADR-0019 for the commands: signals from the GUI never reached a helper running
+as root. The status file stands.*
+
 **Unix signals + a shared status file (option a).** `SIGHUP` tells the running helper to
 re-read the Settings INI (roots/exclusions changed); `SIGUSR1` triggers an immediate
 reindex; `SIGTERM` stops monitoring and exits the helper cleanly. The helper periodically
@@ -68,6 +71,8 @@ side.
 
 Two follow-up questions from an external persistence/monitoring review were resolved via
 `/grill-me` rather than left implicit or decided unilaterally by an agent:
+
+*The reclamation policy below is superseded by ADR-0020.*
 
 **Tombstone reclamation policy: rebuild-only, no standalone compaction pass.**
 `IndexPool::MarkDeleted` never reclaims space -- entries stay in `meta_`/the path pools
@@ -112,4 +117,4 @@ change.
   watching, so a `mkdir d && touch d/f` or an `mv` of a populated directory is not lost.
   Re-emitting an entry a later event also reports is idempotent downstream.
 - The GUI↔helper coupling stays deliberately thin: no socket, no D-Bus service, no
-  daemon-shaped protocol to test and secure -- three signals and one polled file.
+  daemon-shaped protocol to test and secure -- one pipe (ADR-0019) and one polled file.

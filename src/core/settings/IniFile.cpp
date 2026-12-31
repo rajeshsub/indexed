@@ -9,6 +9,10 @@ namespace indexed {
 
 namespace {
 
+// Far more than any list of folders needs. The root helper reads this file
+// for a user who could make it any size (docs/adr/0008).
+constexpr size_t kMaxFileBytes = 1024 * 1024;
+
 std::string EscapeValue(std::string_view value) {
     std::string out;
     out.reserve(value.size());
@@ -64,8 +68,16 @@ bool IniFile::Load(const std::string& path) {
         return !std::filesystem::exists(path, ec);
     }
 
+    std::string contents(kMaxFileBytes + 1, '\0');
+    file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+    contents.resize(static_cast<size_t>(file.gcount()));
+    if (contents.size() > kMaxFileBytes) {
+        return false;
+    }
+
+    std::istringstream lines(contents);
     std::string line;
-    while (std::getline(file, line)) {
+    while (std::getline(lines, line)) {
         std::string_view trimmed = Trim(line);
         if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';') {
             continue;
@@ -82,13 +94,19 @@ bool IniFile::Load(const std::string& path) {
 }
 
 bool IniFile::Save(const std::string& path) const {
+    std::string contents;
+    for (const auto& [key, value] : values_) {
+        contents += key + '=' + EscapeValue(value) + '\n';
+    }
+    // Load would refuse it.
+    if (contents.size() > kMaxFileBytes) {
+        return false;
+    }
     std::ofstream file(path, std::ios::trunc);
     if (!file.is_open()) {
         return false;
     }
-    for (const auto& [key, value] : values_) {
-        file << key << '=' << EscapeValue(value) << '\n';
-    }
+    file << contents;
     return file.good();
 }
 

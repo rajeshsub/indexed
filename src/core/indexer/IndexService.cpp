@@ -76,7 +76,7 @@ void IndexService::RequestIndexing(bool force, ScanOptions options, uint64_t sta
         });
 }
 
-void IndexService::RequestSettingsChange(std::vector<std::string> oldRoots, ScanOptions newOptions,
+void IndexService::RequestSettingsChange(ScanOptions oldOptions, ScanOptions newOptions,
                                          uint64_t staleThresholdSeconds, bool monitorAfter) {
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     {
@@ -90,9 +90,9 @@ void IndexService::RequestSettingsChange(std::vector<std::string> oldRoots, Scan
         scanCancels_.assign(1, cancel);
         ++pendingBusy_;
     }
-    Enqueue([this, oldRoots = std::move(oldRoots), newOptions = std::move(newOptions),
+    Enqueue([this, oldOptions = std::move(oldOptions), newOptions = std::move(newOptions),
              staleThresholdSeconds, monitorAfter, cancel]() {
-        RunSettingsChange(oldRoots, newOptions, staleThresholdSeconds, monitorAfter, cancel);
+        RunSettingsChange(oldOptions, newOptions, staleThresholdSeconds, monitorAfter, cancel);
     });
 }
 
@@ -113,9 +113,10 @@ void IndexService::RequestBackgroundRebuild(ScanOptions options, bool monitorAft
     });
 }
 
-void IndexService::RequestReload() {
+void IndexService::RequestReload(std::vector<std::string> excludedPaths) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reloadExcludedPaths_ = std::move(excludedPaths);
         if (reloadQueued_ || shuttingDown_) {
             return;
         }
@@ -326,9 +327,8 @@ void IndexService::ForgetCancelToken(const std::shared_ptr<std::atomic<bool>>& c
     std::erase(scanCancels_, cancel);
 }
 
-void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
-                                     const ScanOptions& newOptions, uint64_t staleThresholdSeconds,
-                                     bool monitorAfter,
+void IndexService::RunSettingsChange(const ScanOptions& oldOptions, const ScanOptions& newOptions,
+                                     uint64_t staleThresholdSeconds, bool monitorAfter,
                                      const std::shared_ptr<std::atomic<bool>>& cancel) {
     if (!cancel->load()) {
         BeginBusy();
@@ -337,22 +337,29 @@ void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
             std::lock_guard<std::mutex> lock(mutex_);
             scanRunning_ = true;
         }
-        const RootsDiff diff = DiffRoots(oldRoots, newOptions.rootPaths);
+        const RootsDiff diff = DiffRoots(oldOptions.rootPaths, newOptions.rootPaths);
+        const ExclusionsDiff exclusions = DiffExclusions(
+            oldOptions.excludedPaths, newOptions.excludedPaths, newOptions.rootPaths);
         bool completed = true;
-        if (diff.bothChanged() || needsFullRebuild_ ||
+        // Before any scan: a folder the user just excluded is out of the index
+        // and the results at once, even if the rest is cancelled.
+        if (indexer_.HideFolders(exclusions.hidden, idxFilePath_)) {
+            ReportIndexChanged(IndexChange::Kind::PathsRemoved);
+        }
+        if (diff.bothChanged() || needsFullRebuild_ || exclusions.reveals ||
             RemovalOverlapsAKeptRoot(diff.removed, newOptions.rootPaths)) {
             // A cancelled earlier command may have left the live index out of
             // step with oldRoots, so only a full rebuild is trustworthy then.
             completed = indexer_.StartIndexing(/*force=*/true, newOptions, idxFilePath_, clockNs_(),
                                                staleThresholdSeconds, cancel.get());
-        } else if (!diff.added.empty()) {
-            completed = indexer_.IndexPaths(diff.added, newOptions.excludedPaths, cancel.get());
-            if (completed) {
+        } else {
+            indexer_.RemovePaths(diff.removed);
+            if (!diff.added.empty()) {
+                completed = indexer_.IndexPaths(diff.added, newOptions.excludedPaths, cancel.get());
+            }
+            if (completed && !(diff.added.empty() && diff.removed.empty())) {
                 indexer_.PersistIndex(idxFilePath_, clockNs_());
             }
-        } else if (!diff.removed.empty()) {
-            indexer_.RemovePaths(diff.removed);
-            indexer_.PersistIndex(idxFilePath_, clockNs_());
         }
         if (FinishScan() && completed) {
             indexer_.PersistLiveChanges(idxFilePath_);
@@ -373,14 +380,18 @@ void IndexService::RunSettingsChange(const std::vector<std::string>& oldRoots,
 }
 
 void IndexService::RunReload() {
+    std::vector<std::string> excludedPaths;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         reloadQueued_ = false;
+        excludedPaths = reloadExcludedPaths_;
     }
     IndexSerializer::LoadResult result = IndexSerializer::Load(idxFilePath_);
     if (!result.success) {
         return;  // missing or mid-replacement; the helper's next save triggers another
     }
+    // The helper may have saved it before it read the user's last change.
+    Indexer::LeaveOutExcluded(result.pool, excludedPaths);
     store_.LoadPool(std::move(result.pool), result.buildTimestampNs, result.lastMonitorStopNs);
     ReportIndexChanged(IndexChange::Kind::Reloaded);
 }

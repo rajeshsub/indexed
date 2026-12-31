@@ -41,8 +41,9 @@ Qt-dependent code.
   OS processes. The GUI never runs as root; `indexed-helper` is launched once via
   `pkexec` for the GUI session's lifetime (`docs/adr/0008`), from its installed path
   only (`docs/adr/0018`).
-- **GUI <-> helper channel:** Unix signals (`SIGHUP` rescan, `SIGUSR1`, `SIGTERM` shutdown)
-  plus a shared `StatusFile` for progress. The on-disk index (`.idx`) is whole-file-reload,
+- **GUI <-> helper channel:** commands on the helper's standard input (`HelperControl`:
+  reload settings, reindex; end of input means stop, so the helper can't outlive the GUI,
+  `docs/adr/0019`) plus a shared `StatusFile` for progress. The on-disk index (`.idx`) is whole-file-reload,
   not a delta protocol -- the GUI loads/searches it in-process; it never talks to the
   helper's in-memory state directly.
 - **Fallback:** without root, `indexed-helper` cannot use `fanotify` and falls back to
@@ -87,7 +88,8 @@ Qt-dependent code.
    visible query re-runs.
 4. **Settings change:** `IndexService` diffs old vs. new `SelectedRoots` -> incremental
    `IndexPaths`/`RemovePaths` when only one side changed, a full rebuild when both did,
-   then saves and restarts monitoring.
+   then saves and restarts monitoring. A newly excluded folder leaves the index first, and
+   at once; one no longer excluded needs a full rebuild.
 5. **Automatic Reindex while running (`docs/adr/0015`):** every 10 minutes `MainWindow`
    asks `ReindexSchedule` whether the index is past `ReindexIntervalHours`; if so, and the
    app isn't elevated or already rebuilding, `IndexService::RequestBackgroundRebuild`
@@ -109,7 +111,7 @@ Qt-dependent code.
 | utf8proc | FetchContent | UTF-8 case-folding/diacritics decomposition |
 | GoogleTest/GoogleMock | FetchContent | Test suite |
 | libblkid, libudev | system `pkg_check_modules` (optional) | Mount labels, hotplug events |
-| linuxdeploy, linuxdeploy-plugin-qt, patchelf | downloaded at AppImage build time (`packaging/appimage/build-appimage.sh`) | AppImage packaging, not a runtime dependency |
+| linuxdeploy, linuxdeploy-plugin-qt, AppImage runtime, patchelf | downloaded at AppImage build time, pinned by SHA-256 (`packaging/appimage/build-appimage.sh`) | AppImage packaging, not a runtime dependency |
 | CPack | part of CMake (`cmake/Packaging.cmake`) | `.rpm`/`.deb` packaging (`docs/adr/0018`) |
 
 ## Performance instrumentation

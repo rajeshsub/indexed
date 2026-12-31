@@ -6,12 +6,14 @@
 // HelperElevated.BtrfsSubvolume needs a btrfs folder: INDEXED_TEST_BTRFS_DIR,
 // or the test binary's own folder when that is on btrfs.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "FsFixtures.h"
+#include "platform/HelperControl.h"
 #include "storage/IndexSerializer.h"
 #include <algorithm>
 #include <chrono>
@@ -63,7 +65,7 @@ bool WaitUntil(const std::function<bool()>& done) {
         if (done()) {
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return done();
 }
@@ -82,9 +84,7 @@ public:
     HelperRun(const std::string& appDir, const std::string& root, uid_t uid) : appDir_(appDir) {
         fs::create_directory(appDir_);
         fs::copy_file(INDEXED_HELPER_BINARY, appDir_ + "/indexed-helper");
-        WriteFile(appDir_ + "/indexed.conf", "LogLevel=INFO\nSelectedRoots=" + root +
-                                                 "\nExcludedPaths=/proc\n"
-                                                 "ReindexIntervalHours=168\nFirstRunComplete=1\n");
+        WriteSettings(root, "/proc");
         ChownTree(appDir_, uid);
         fs::permissions(appDir_ + "/indexed-helper", fs::perms::owner_all);
 
@@ -92,12 +92,24 @@ public:
         const std::string uidVar = "PKEXEC_UID=" + std::to_string(uid);
         std::vector<char*> argv{const_cast<char*>(helper.c_str()), nullptr};
         std::vector<char*> envp{const_cast<char*>(uidVar.c_str()), nullptr};
-        if (posix_spawn(&pid_, helper.c_str(), nullptr, nullptr, argv.data(), envp.data()) != 0) {
+        // Its standard input is a pipe from this process, as from the GUI.
+        int control[2] = {-1, -1};
+        if (pipe2(control, O_CLOEXEC) != 0) {
+            return;
+        }
+        control_ = control[1];
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, control[0], STDIN_FILENO);
+        if (posix_spawn(&pid_, helper.c_str(), &actions, nullptr, argv.data(), envp.data()) != 0) {
             pid_ = -1;
         }
+        posix_spawn_file_actions_destroy(&actions);
+        close(control[0]);
     }
 
     ~HelperRun() {
+        CloseControl();
         if (pid_ > 0) {
             kill(pid_, SIGKILL);
             waitpid(pid_, nullptr, 0);
@@ -109,10 +121,28 @@ public:
 
     bool Started() const { return pid_ > 0; }
 
+    // `roots`: one, or several with a literal \n between them, as Settings
+    // writes them.
+    void WriteSettings(const std::string& roots, const std::string& excluded) const {
+        WriteFile(appDir_ + "/indexed.conf", "LogLevel=INFO\nSelectedRoots=" + roots +
+                                                 "\nExcludedPaths=" + excluded +
+                                                 "\nReindexIntervalHours=168\n"
+                                                 "FirstRunComplete=1\n");
+    }
+
+    bool WaitForStatus(const std::string& text) const {
+        return WaitUntil([&]() {
+            return ReadFile(appDir_ + "/indexed.status").find(text) != std::string::npos;
+        });
+    }
+
+    // Complete coverage too: the first such status is written before the
+    // monitors have started, and a change made then would be missed.
     bool WaitUntilWatching() const {
         return WaitUntil([this]() {
-            return ReadFile(appDir_ + "/indexed.status").find("State=WatchingForChanges\n") !=
-                   std::string::npos;
+            const std::string status = ReadFile(appDir_ + "/indexed.status");
+            return status.find("State=WatchingForChanges\n") != std::string::npos &&
+                   status.find("LiveCoverageComplete=1\n") != std::string::npos;
         });
     }
 
@@ -141,9 +171,21 @@ public:
         });
     }
 
-    // SIGTERM, as the GUI sends on exit; returns the exit status.
+    bool Send(HelperCommand command) {
+        const std::string line = HelperCommandLine(command);
+        return write(control_, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    }
+
+    void Signal(int signal) const { kill(pid_, signal); }
+
+    // Closes the pipe, as the GUI exiting or crashing does; returns the exit
+    // status.
     int Stop() {
-        kill(pid_, SIGTERM);
+        CloseControl();
+        return WaitForExit();
+    }
+
+    int WaitForExit() {
         int status = -1;
         const bool exited = WaitUntil([&]() { return waitpid(pid_, &status, WNOHANG) == pid_; });
         if (!exited) {
@@ -154,8 +196,16 @@ public:
     }
 
 private:
+    void CloseControl() {
+        if (control_ >= 0) {
+            close(control_);
+            control_ = -1;
+        }
+    }
+
     std::string appDir_;
     pid_t pid_ = -1;
+    int control_ = -1;
 };
 
 struct Expectation {
@@ -239,6 +289,73 @@ TEST(HelperElevated, FanotifyReportsChangesInsideTheRootOnly) {
     EXPECT_TRUE(helper.WaitForIndex([&](const IndexPool& pool) { return Matches(pool, expected); }))
         << Describe(scratch.Path() + "/app", expected);
     EXPECT_EQ(helper.Stop(), 0);
+}
+
+// The GUI runs unprivileged, so it can't signal the helper; it writes to its
+// standard input (docs/adr/0019).
+TEST(HelperElevated, ObeysTheGuiThroughStandardInput) {
+    const std::optional<uid_t> uid = TargetUid();
+    if (geteuid() != 0 || !uid) {
+        GTEST_SKIP() << "needs root and SUDO_UID or PKEXEC_UID";
+    }
+    ScratchDir scratch("helpercontrol");
+    const std::string root = scratch.Path() + "/root";
+    const std::string app = scratch.Path() + "/app";
+    const std::string pipe = scratch.Path() + "/pipe";
+    SeedFiles(root + "/private");
+    SeedFiles(root + "/open");
+    ASSERT_EQ(mkfifo(pipe.c_str(), 0644), 0);
+    ChownTree(scratch.Path(), *uid);
+
+    HelperRun helper(app, root, *uid);
+    ASSERT_TRUE(helper.Started());
+    ASSERT_TRUE(helper.WaitUntilWatching());
+    const auto log = [&]() { return ReadFile(app + "/indexed.log"); };
+
+    // A new exclusion: applied without a rebuild.
+    helper.WriteSettings(root, root + "/private");
+    ASSERT_TRUE(helper.Send(HelperCommand::ReloadSettings));
+    const Expectation expected{{root + "/open/before.txt"}, {root + "/private/before.txt"}};
+    EXPECT_TRUE(helper.WaitForIndex([&](const IndexPool& pool) { return Matches(pool, expected); }))
+        << Describe(app, expected);
+    EXPECT_NE(log().find("settings reloaded"), std::string::npos) << log();
+    EXPECT_EQ(log().find("rebuilding"), std::string::npos) << log();
+
+    // A pipe among the roots: opening it, as root, would wait forever.
+    helper.WriteSettings(root + "\\n" + pipe, "/proc");
+    ASSERT_TRUE(helper.Send(HelperCommand::ReloadSettings));
+    const Expectation back{{root + "/private/before.txt", pipe}, {}};
+    EXPECT_TRUE(helper.WaitForIndex([&](const IndexPool& pool) { return Matches(pool, back); }))
+        << Describe(app, back);
+
+    ASSERT_TRUE(helper.Send(HelperCommand::Reindex));
+    EXPECT_TRUE(WaitUntil([&]() { return log().find("reindex requested") != std::string::npos; }))
+        << log();
+    EXPECT_EQ(helper.Stop(), 0);
+
+    // The system shutting down still ends it by signal.
+    HelperRun signalled(scratch.Path() + "/app2", root, *uid);
+    ASSERT_TRUE(signalled.Started());
+    ASSERT_TRUE(signalled.WaitUntilWatching());
+    signalled.Signal(SIGTERM);
+    EXPECT_EQ(signalled.WaitForExit(), 0);
+}
+
+// The GUI closes while the helper is still scanning, here the whole system.
+TEST(HelperElevated, StopsInTheMiddleOfAScan) {
+    const std::optional<uid_t> uid = TargetUid();
+    if (geteuid() != 0 || !uid) {
+        GTEST_SKIP() << "needs root and SUDO_UID or PKEXEC_UID";
+    }
+    ScratchDir scratch("helperstop");
+    const std::string app = scratch.Path() + "/app";
+    ChownTree(scratch.Path(), *uid);
+    HelperRun helper(app, "/", *uid);
+    ASSERT_TRUE(helper.Started());
+    ASSERT_TRUE(helper.WaitForStatus("State=Scanning\n"));
+    EXPECT_EQ(helper.Stop(), 0);
+    // Saved only by a scan that ran to its end.
+    EXPECT_FALSE(fs::exists(app + "/indexed.idx"));
 }
 
 // A root that is a btrfs subvolume can't take a filesystem-wide fanotify mark
