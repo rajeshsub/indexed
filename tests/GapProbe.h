@@ -26,10 +26,10 @@ struct ThreadTimePoint {
 
 inline ThreadTimePoint NowThreadTime() {
     ThreadTimePoint point;
-    struct timespec wall{};
+    struct timespec wall {};
     clock_gettime(CLOCK_MONOTONIC, &wall);
     point.wallNs = static_cast<int64_t>(wall.tv_sec) * 1'000'000'000LL + wall.tv_nsec;
-    struct timespec cpu{};
+    struct timespec cpu {};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
     point.cpuNs = static_cast<int64_t>(cpu.tv_sec) * 1'000'000'000LL + cpu.tv_nsec;
     return point;
@@ -54,10 +54,16 @@ inline bool IsSelfInflictedGap(int64_t wallMs, int64_t cpuMs) {
 // separately via MaxDescheduledMs() instead of counting toward Stop().
 class GapProbe {
 public:
+    using Clock = ThreadTimePoint (*)();
+
+    // Tests of the probe itself pass their own clock: on a busy machine, how
+    // much a thread really runs can't be known in advance.
+    explicit GapProbe(Clock clock = NowThreadTime) : clock_(clock) {}
+
     void Start() {
         maxBlockedMs_ = 0;
         maxDescheduledMs_ = 0;
-        last_ = NowThreadTime();
+        last_ = clock_();
     }
 
     // Call periodically from the watched thread; NOT thread-safe to call
@@ -78,7 +84,7 @@ public:
 
 private:
     void Sample() {
-        const ThreadTimePoint now = NowThreadTime();
+        const ThreadTimePoint now = clock_();
         const int64_t wallMs = (now.wallNs - last_.wallNs) / 1'000'000;
         const int64_t cpuMs = (now.cpuNs - last_.cpuNs) / 1'000'000;
         last_ = now;
@@ -92,6 +98,7 @@ private:
         }
     }
 
+    Clock clock_;
     ThreadTimePoint last_;
     int64_t maxBlockedMs_ = 0;
     int64_t maxDescheduledMs_ = 0;

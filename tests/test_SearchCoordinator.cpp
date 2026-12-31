@@ -173,7 +173,10 @@ void TestSearchCoordinator::newQueryDoesNotWaitForASlowToCancelSearch() {
     QCOMPARE(engine_.calls.load(), 2);
     QVERIFY2(longestEventLoopTurnMs < 50,
              qPrintable(QString("UI thread blocked for %1 ms").arg(longestEventLoopTurnMs)));
-    QVERIFY(ready.wait(2000));
+    // The results may already have arrived in the loop above, so look at the
+    // count and don't wait for one more signal.
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 2000);
+    QTest::qWait(50);
     QCOMPARE(ready.count(), 1);  // the superseded search's results are discarded
     QCOMPARE(engine_.lastQuery, std::string("second"));
 }
